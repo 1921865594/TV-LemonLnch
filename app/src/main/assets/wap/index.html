@@ -25,6 +25,14 @@
         .ok { color:#22985b; }
         .err { color:#d74444; }
         .note { margin-top:18px; padding:14px 16px; border-radius:14px; background:#fff8df; color:#7d611d; font-size:14px; }
+        .wallpaper { margin-top:22px; padding:20px; border-radius:18px; background:#f5f8ff; border:1px solid #e2eafa; }
+        .wallpaper.active { border-color:#71a9ea; background:#edf6ff; }
+        .active-pill { margin-left:8px; padding:4px 9px; border-radius:999px; background:#d9edff; color:#2168a8; font-size:12px; font-weight:700; }
+        .wallpaper h2 { margin:0 0 8px; font-size:19px; }
+        .wallpaper p { margin:0 0 14px; color:#718098; font-size:13px; }
+        .wallpaper-actions { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+        .button.secondary { background:#e8eef8; color:#34445c; }
+        .wallpaper-status { min-height:20px; margin-top:10px; font-size:13px; color:#718098; }
     </style>
 </head>
 <body>
@@ -34,13 +42,35 @@
         <p class="sub">手机、电脑与电视在同一局域网内，无需账号即可把文件发送到电视。</p>
 
         <div class="drop" id="dropArea">
-            <label class="button" for="fileInput">选择文件并开始上传</label>
+            <label class="button" for="fileInput">选择文件并上传</label>
             <input id="fileInput" type="file" multiple>
-            <div class="tip">支持 APK、M3U/TXT、图片、视频及其他普通文件；文件保存到电视的 Download 目录。</div>
+            <div class="tip">支持 APK、M3U/TXT、图片等文件保存到电视的 Download 目录。</div>
         </div>
 
         <div id="queue"></div>
-        <div class="note">APK 上传完成后，回到电视端“文件快传”窗口，点击对应 APK 即可调用系统安装程序。</div>
+        <div class="note">文件未上传完成请勿退出本页面</div>
+
+        <section class="wallpaper" id="imageWallpaperCard">
+            <h2>自定义桌面图片壁纸 <span class="active-pill" id="imageWallpaperActive" hidden>当前启用</span></h2>
+            <p>选择图片后会自动设为桌面壁纸</p>
+            <div class="wallpaper-actions">
+                <button class="button" type="button" id="chooseImageWallpaper">设置自定义桌面图片壁纸</button>
+                <button class="button secondary" type="button" id="clearImageWallpaper">清除</button>
+                <input id="imageWallpaperInput" type="file" accept="image/*">
+            </div>
+            <div class="wallpaper-status" id="imageWallpaperStatus"></div>
+        </section>
+
+        <section class="wallpaper" id="videoWallpaperCard">
+            <h2>自定义桌面视频壁纸 <span class="active-pill" id="videoWallpaperActive" hidden>当前启用</span></h2>
+            <p>选择视频后会自动设为桌面动态壁纸(30秒以内的视频)</p>
+            <div class="wallpaper-actions">
+                <button class="button" type="button" id="chooseVideoWallpaper">设置自定义桌面视频壁纸</button>
+                <button class="button secondary" type="button" id="clearVideoWallpaper">清除</button>
+                <input id="videoWallpaperInput" type="file" accept="video/*">
+            </div>
+            <div class="wallpaper-status" id="videoWallpaperStatus"></div>
+        </section>
     </section>
 </div>
 <script>
@@ -119,6 +149,107 @@
         drop.style.background = '#f7fbff';
         addFiles(e.dataTransfer.files);
     });
+
+    function refreshWallpaperState() {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', '/wallpaper-state', true);
+        xhr.onload = function () {
+            if (xhr.status < 200 || xhr.status >= 300) return;
+            const active = (xhr.responseText || '').trim();
+            ['image', 'video'].forEach(function (type) {
+                const selected = active === type;
+                document.getElementById(type + 'WallpaperCard').classList.toggle('active', selected);
+                document.getElementById(type + 'WallpaperActive').hidden = !selected;
+                if (!selected) {
+                    const status = document.getElementById(type + 'WallpaperStatus');
+                    status.textContent = active === 'none' ? '当前未启用' : '未启用（另一种壁纸类型已选中）';
+                    status.style.color = '#718098';
+                } else {
+                    const status = document.getElementById(type + 'WallpaperStatus');
+                    status.textContent = '当前已启用';
+                    status.style.color = '#22985b';
+                }
+            });
+        };
+        xhr.send(null);
+    }
+
+    function uploadWallpaper(file, type) {
+        if (!file) return;
+        const status = document.getElementById(type + 'WallpaperStatus');
+        status.className = 'wallpaper-status';
+        status.textContent = '正在上传 · ' + file.name;
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/wallpaper-upload/' + type, true);
+        xhr.responseType = 'text';
+        xhr.timeout = 600000;
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.setRequestHeader('X-File-Name-UTF8', encodeURIComponent(file.name));
+        if (file.type) xhr.setRequestHeader('X-File-Mime', file.type);
+        xhr.upload.addEventListener('progress', function (e) {
+            if (e.lengthComputable) {
+                status.textContent = '正在上传 · ' + Math.round(e.loaded / e.total * 100) + '%';
+            }
+        });
+        xhr.onload = function () {
+            if (xhr.status >= 200 && xhr.status < 300) {
+                status.textContent = '自定义壁纸设置成功';
+                status.style.color = '#22985b';
+                alert('自定义壁纸设置成功');
+                refreshWallpaperState();
+            } else {
+                status.textContent = '自定义壁纸设置失败请重试或更换其他壁纸';
+                status.style.color = '#d74444';
+                alert('自定义壁纸设置失败请重试或更换其他壁纸');
+            }
+        };
+        xhr.onerror = xhr.ontimeout = function () {
+            status.textContent = '自定义壁纸设置失败请重试或更换其他壁纸';
+            status.style.color = '#d74444';
+            alert('自定义壁纸设置失败请重试或更换其他壁纸');
+        };
+        xhr.send(file);
+    }
+
+    function clearWallpaper(type) {
+        const status = document.getElementById(type + 'WallpaperStatus');
+        status.className = 'wallpaper-status';
+        status.textContent = '正在清除…';
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/wallpaper-clear/' + type, true);
+        xhr.timeout = 30000;
+        xhr.onload = function () {
+            if (xhr.status >= 200 && xhr.status < 300) {
+                status.textContent = '已清除';
+                status.style.color = '#22985b';
+                refreshWallpaperState();
+            } else {
+                status.textContent = '清除失败，请重试';
+                status.style.color = '#d74444';
+            }
+        };
+        xhr.onerror = xhr.ontimeout = function () {
+            status.textContent = '清除失败，请重试';
+            status.style.color = '#d74444';
+        };
+        xhr.send(null);
+    }
+
+    const imageInput = document.getElementById('imageWallpaperInput');
+    const videoInput = document.getElementById('videoWallpaperInput');
+    document.getElementById('chooseImageWallpaper').addEventListener('click', function () { imageInput.click(); });
+    document.getElementById('chooseVideoWallpaper').addEventListener('click', function () { videoInput.click(); });
+    document.getElementById('clearImageWallpaper').addEventListener('click', function () { clearWallpaper('image'); });
+    document.getElementById('clearVideoWallpaper').addEventListener('click', function () { clearWallpaper('video'); });
+    imageInput.addEventListener('change', function () {
+        if (imageInput.files && imageInput.files[0]) uploadWallpaper(imageInput.files[0], 'image');
+        imageInput.value = '';
+    });
+    videoInput.addEventListener('change', function () {
+        if (videoInput.files && videoInput.files[0]) uploadWallpaper(videoInput.files[0], 'video');
+        videoInput.value = '';
+    });
+    refreshWallpaperState();
 })();
 </script>
 </body>
