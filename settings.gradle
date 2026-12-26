@@ -3,6 +3,17 @@ pluginManagement {
         google()
         mavenCentral()
         gradlePluginPortal()
+        // Fallback mirrors for Android IDE environments with unreliable Google Maven access.
+        maven { url = uri('https://maven.aliyun.com/repository/google') }
+        maven { url = uri('https://maven.aliyun.com/repository/public') }
+        maven { url = uri('https://maven.aliyun.com/repository/gradle-plugin') }
+    }
+}
+
+// Store task-output cache inside the root project's build directory.
+buildCache {
+    local {
+        directory = new File(rootDir, "build/gradle/task-cache")
     }
 }
 
@@ -11,6 +22,9 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // Keep the official repositories first; mirrors are only fallbacks.
+        maven { url = uri('https://maven.aliyun.com/repository/google') }
+        maven { url = uri('https://maven.aliyun.com/repository/public') }
     }
 }
 

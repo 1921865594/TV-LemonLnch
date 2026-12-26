@@ -1,3 +1,6 @@
 plugins {
-    id "com.android.application" version "8.5.2" apply false
+    id "com.android.application" version "9.5.0" apply false
 }
+
+// Keep root-project build outputs and initialization artifacts under TV-LemonLnch/build.
+layout.buildDirectory = layout.projectDirectory.dir("build")
