@@ -1,0 +1,9 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <dimen name="connect_card_padding">40dp</dimen>
+    <dimen name="connect_title_size">36sp</dimen>
+    <dimen name="connect_body_size">26sp</dimen>
+    <dimen name="connect_pin_size">38sp</dimen>
+    <dimen name="connect_button_size">28sp</dimen>
+    <dimen name="connect_button_height">80dp</dimen>
+</resources>

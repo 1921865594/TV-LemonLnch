@@ -1,3 +1,4 @@
+<?xml version='1.0' encoding='utf-8'?>
 <resources>
     <string name="app_name">柠檬桌面</string>
     <string name="accessibility_service_label">柠檬桌面辅助服务</string>
@@ -10,6 +11,7 @@
     <string name="live_preview_desc">开启后在桌面显示直播预览控件；关闭时桌面不显示直播预览。</string>
     <string name="section_controls">控制</string>
     <string name="section_appearance">外观</string>
+    <string name="section_screen_cast">投屏</string>
     <string name="section_language">语言</string>
     <string name="section_permissions">系统权限管理</string>
     <string name="section_system_settings">系统设置</string>
@@ -27,8 +29,10 @@
     <string name="theme_custom_url_desc">下载并使用远程图片</string>
     <string name="theme_custom_video">自定义视频</string>
     <string name="theme_custom_video_desc">选择本地视频文件，静音循环播放</string>
-    <string name="theme_custom_gradient">自定义渐变</string>
+    <string name="theme_custom_gradient">渐变壁纸</string>
     <string name="theme_custom_gradient_desc">使用平滑的启动器渐变</string>
+    <string name="theme_custom_wallpaper">自定义壁纸</string>
+    <string name="theme_custom_wallpaper_desc">打开文件快传，上传自定义图片或视频壁纸</string>
     <string name="theme_custom_image_applied">自定义图片已应用</string>
     <string name="theme_custom_video_applied">自定义视频已应用</string>
     <string name="theme_custom_url_dialog_title">自定义图片 URL</string>
@@ -39,7 +43,7 @@
     <string name="common_download">下载</string>
     <string name="common_cancel">取消</string>
 
-    <!-- 自动清理相关 -->
+    
     <string name="auto_clean_title">自动清理内存</string>
     <string name="auto_clean_toggle_title">启用自动清理</string>
     <string name="auto_clean_toggle_desc">当启动器回到前台时，杀死不在白名单中的后台应用</string>
@@ -112,6 +116,28 @@
     <string name="appearance_icon_pack_desc">占位：Android 图标包解析即将推出</string>
     <string name="appearance_icon_pack_toast">图标包支持将在下一版本中添加。</string>
 
+    <string name="screen_cast_title">投屏设置</string>
+    <string name="screen_cast_toggle">投屏开关</string>
+    <string name="screen_cast_toggle_desc">开启后在主页显示投屏状态快捷入口</string>
+    <string name="screen_cast_name">自定义投屏名称</string>
+    <string name="screen_cast_name_desc">设置其他设备识别本机时显示的名称</string>
+    <string name="screen_cast_local_name">本机投屏名称</string>
+    <string name="screen_cast_name_hint">请输入投屏名称</string>
+    <string name="screen_cast_default_name">柠檬投屏</string>
+    <string name="screen_cast_address">本机 IP 地址 + 投屏端口</string>
+    <string name="screen_cast_address_desc">当前网络接口的本机 IPv4 地址和预留端口</string>
+    <string name="screen_cast_auto_rotate">自动旋转适配屏幕</string>
+    <string name="screen_cast_auto_rotate_desc">保存自动旋转适配选项（当前版本仅保留界面状态）</string>
+    <string name="screen_cast_miracast_channel_title">Miracast 通道选择(需要授予Root权限)</string>
+    <string name="screen_cast_miracast_channel_desc">可手动选择要运行的系统级 Miracast 通道。两个通道独立运行；更改后在接收服务下次启动时生效。默认根据安卓系统版本自动选择</string>
+    <string name="screen_cast_miracast_channel_legacy">通道 一：适合老设备</string>
+    <string name="screen_cast_miracast_channel_legacy_desc">使用通道 一 自己的 Root、Supplicant、Wi-Fi Direct 和 RTSP/RTP 接收链路。</string>
+    <string name="screen_cast_miracast_channel_modern">通道 二：适合新设备</string>
+    <string name="screen_cast_miracast_channel_modern_desc">使用通道 二 自己的 system UID / 系统框架或 Root / Supplicant 链路。</string>
+    <string name="screen_cast_miracast_channel_saved">Miracast 通道选择已保存。请重启接收服务使其生效。</string>
+    <string name="screen_cast_status_title">投屏状态</string>
+    <string name="screen_cast_ui_only_note">接收服务会在后台运行并广播支持的投屏协议。</string>
+
     <string name="language_title">语言</string>
     <string name="language_system">跟随设备语言</string>
     <string name="language_system_desc">使用系统默认语言</string>
@@ -120,7 +146,7 @@
     <string name="language_english">English</string>
     <string name="language_english_desc">英文</string>
 
-    <!-- 新增权限管理字符串 -->
+    
     <string name="permission_note">点击任意权限跳转到系统设置页面。</string>
     <string name="permission_autostart">自启动权限</string>
     <string name="permission_battery">电池忽略优化</string>
@@ -136,11 +162,50 @@
     <string name="permission_persistent_notification">常驻通知权限</string>
     <string name="permission_open_failed">无法打开权限设置</string>
 
+    <string name="about_open_github_releases">打开 GitHub Releases</string>
+    <string name="about_check_updates">检查更新</string>
+    <string name="update_status_not_checked">尚未检查</string>
+    <string name="update_checking">正在检查更新…</string>
+    <string name="update_status_failed">检查更新失败：%1$s</string>
+    <string name="update_check_failed">检查更新失败，请检查网络后重试。</string>
+    <string name="update_status_up_to_date">当前已是最新版本（%1$s）</string>
+    <string name="update_already_latest">当前已经是最新版本。</string>
+    <string name="update_status_available">发现新版本：%1$s（%2$s）</string>
+    <string name="update_dialog_title">发现新版本 %1$s</string>
+    <string name="update_dialog_message">当前版本：%1$s\n最新版本：%2$s\n当前设备架构：%3$s\n\n更新说明：\n%4$s</string>
+    <string name="update_no_release_notes">此版本没有提供更新说明。</string>
+    <string name="update_arch_apk_missing">此 Release 尚未提供当前设备架构的 APK。请打开 GitHub Releases 查看可用安装包。</string>
+    <string name="update_action_later">稍后再说</string>
+    <string name="update_action_download">下载并安装</string>
+    <string name="update_action_open_release">打开发布页面</string>
+    <string name="update_release_page_missing">GitHub 发布页面地址不可用。</string>
+    <string name="update_release_page_failed">无法打开 GitHub 发布页面。</string>
+    <string name="update_download_title">正在下载更新</string>
+    <string name="update_download_message">正在下载版本 %1$s（%2$s）…</string>
+    <string name="update_status_downloaded">已下载 %1$s，正在启动安装程序</string>
+    <string name="update_download_complete">下载完成，正在启动安装程序…</string>
+    <string name="update_status_download_failed">更新下载失败</string>
+    <string name="update_download_failed_title">下载失败</string>
+    <string name="update_download_failed_message">无法下载或验证更新安装包：\n%1$s</string>
+    <string name="update_install_file_missing">下载的安装文件不存在。</string>
+    <string name="update_install_permission">请允许本应用安装未知来源应用，返回后将自动继续安装。</string>
+    <string name="update_install_permission_denied">未授予安装未知来源应用的权限。</string>
+    <string name="update_install_start_failed">无法启动安装程序：%1$s</string>
+    <string name="update_status_installing">正在打开 Android 安装程序…</string>
+    <string name="update_installer_unavailable">系统中没有可用的应用安装程序。</string>
+    <string name="update_installer_failed">无法打开系统应用安装程序。</string>
     <string name="about_title">柠檬桌面</string>
     <string name="about_note">柠檬桌面专注于本地自定义电视桌面。</string>
     <string name="about_reset">重置启动器自定义</string>
     <string name="about_reset_desc">恢复默认值</string>
     <string name="about_reset_toast">设置已重置</string>
+    <string name="help_runtime_log_title">日志</string>
+    <string name="help_runtime_log_toggle">记录运行日志</string>
+    <string name="help_runtime_log_toggle_desc">开启后记录运行日志。</string>
+    <string name="help_runtime_log_path">日志文件：Download/TV-LemonLnch/TV-LemonLnch.log 或 \n /data/user/0/com.lemonlnch/files/runtime_logs/TV-LemonLnch.log。</string>
+    <string name="help_runtime_log_enabled_toast">日志已开启</string>
+    <string name="help_runtime_log_disabled_toast">日志已关闭</string>
+
 
     <string name="help_note">柠檬桌面专注于本地自定义电视桌面。</string>
 
@@ -188,7 +253,7 @@
     <string name="dock_already_exists">已在 Dock 中</string>
     <string name="dock_full">Dock 已满</string>
 
-    <!-- 应用直达新增字符串 -->
+    
     <string name="shortcut_section">应用直达</string>
     <string name="shortcut_configure">配置应用直达</string>
     <string name="shortcut_configure_desc">绑定数字键或自定义遥控按键，快速启动应用</string>
@@ -207,4 +272,4 @@
     <string name="shortcut_cleared">已清空</string>
     <string name="shortcut_no_apps">没有可用的应用</string>
     <string name="shortcut_app_not_installed">应用未安装，请重新绑定</string>
-</resources>
+<string name="screen_cast_auto_start">开机自启动接收服务</string><string name="screen_cast_auto_start_desc">电视开机后自动启动后台投屏接收服务，默认开启。</string><string name="screen_cast_castplus">华为 Cast+ 接收服务</string><string name="screen_cast_castplus_desc">默认开启华为 Cast+ 接收协议，支持兼容的华为设备投屏。</string><string name="screen_cast_protocols_note">所有接收协议共用同一个投屏名称。接收协议：Miracast、AirPlay、DLNA、Google Cast、Huawei Cast+。 \n Miracast 还依赖本机 Root权限 Wi-Fi Direct 和厂商驱动支持。</string><string name="screen_cast_runtime_status">接收服务状态：%1$s</string><string name="screen_cast_service_running">正在运行，等待投屏连接</string><string name="screen_cast_service_waiting_network">正在等待网络地址</string><string name="screen_cast_service_starting">正在启动接收服务</string><string name="screen_cast_service_stopped">已停止</string><string name="screen_cast_service_start_failed">无法启动投屏接收服务：%1$s</string></resources>
