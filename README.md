@@ -5,7 +5,7 @@
 
 [中文](#中文) · [English](#english) · [项目仓库](https://github.com/1921865594/TV-LemonLnch) · [Releases / APK 下载](https://github.com/1921865594/TV-LemonLnch/releases) · [IPTV 预览组件](https://github.com/1921865594/Lemon-IPTV-v2)
 
-> 当前项目版本：**1.2（versionCode 102）**。功能是否可用还取决于设备 Android 版本、芯片架构、厂商固件、网络环境及所授予的系统权限。本文按当前仓库源码和资源整理；标注为限制或实验性的能力不代表所有电视均可使用。
+>功能是否可用还取决于设备 Android 版本、芯片架构、厂商固件、网络环境及所授予的系统权限。本文按当前仓库源码和资源整理；标注为限制或实验性的能力不代表所有电视均可使用。
 
 ## 界面预览
 
@@ -252,6 +252,11 @@ TV-LemonLnch/
 
 - [GitHub Issues](https://github.com/1921865594/TV-LemonLnch/issues)
 - [GitHub Releases](https://github.com/1921865594/TV-LemonLnch/releases)
+
+
+### 赞赏
+<img src="赞赏.png" alt="欢迎赞赏" width="480">
+
 
 ---
 
