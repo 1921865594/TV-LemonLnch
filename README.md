@@ -146,7 +146,7 @@
 
 | 组件 | 版本 / 配置 |
 |---|---|
-| JDK | **17** |
+| JDK | **21** |
 | Android Gradle Plugin | **9.5.0** |
 | Gradle Wrapper | **9.6.0**（`gradle-9.6.0-bin.zip`） |
 | Android SDK Compile | **36** |
@@ -154,7 +154,7 @@
 | Android SDK Minimum | **21** |
 | Android NDK | **29.0.14206865** |
 | CMake | **3.22.1** |
-| Java 源码级别 | **Java 17** |
+| Java 源码级别 | **Java 21** |
 | Native 构建 | C / C++，通过 CMake 与 Android NDK 构建 |
 | 输出 ABI | `arm64-v8a`、`armeabi-v7a` 两个独立 APK |
 
@@ -267,7 +267,7 @@ TV-LemonLnch/
 
 [中文](#中文) · [English](#english) · [Source repository](https://github.com/1921865594/TV-LemonLnch) · [Releases / APKs](https://github.com/1921865594/TV-LemonLnch/releases) · [IPTV preview companion](https://github.com/1921865594/Lemon-IPTV-v2)
 
-> Current project version: **1.2 (versionCode 102)**. Availability depends on the Android version, CPU ABI, vendor firmware, network environment and granted system permissions. This document describes the implementation in the current repository. Features marked as limited or experimental are not guaranteed to work on every TV device.
+>  Availability depends on the Android version, CPU ABI, vendor firmware, network environment and granted system permissions. This document describes the implementation in the current repository. Features marked as limited or experimental are not guaranteed to work on every TV device.
 
 ## Screenshots
 
@@ -409,7 +409,7 @@ The following versions are taken from the repository's current Gradle configurat
 
 | Component | Version / configuration |
 |---|---|
-| JDK | **17** |
+| JDK | **21** |
 | Android Gradle Plugin | **9.5.0** |
 | Gradle Wrapper | **9.6.0** (`gradle-9.6.0-bin.zip`) |
 | Android SDK Compile | **36** |
@@ -417,7 +417,7 @@ The following versions are taken from the repository's current Gradle configurat
 | Android SDK Minimum | **21** |
 | Android NDK | **29.0.14206865** |
 | CMake | **3.22.1** |
-| Java source / target | **Java 17** |
+| Java source / target | **Java 21** |
 | Native build | C / C++ built with CMake and the Android NDK |
 | Output ABIs | Separate APKs for `arm64-v8a` and `armeabi-v7a` |
 
