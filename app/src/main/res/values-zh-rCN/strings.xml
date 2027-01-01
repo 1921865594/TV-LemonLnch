@@ -52,6 +52,8 @@
     <string name="auto_clean_whitelist_desc">选择不会被杀死的应用</string>
     <string name="auto_clean_whitelist_title">选择保持存活的应用</string>
     <string name="auto_clean_whitelist_saved">白名单已保存</string>
+    <string name="auto_clean_now">立即清理运行内存</string>
+    <string name="auto_clean_now_desc">立即清理符合条件的第三方应用，保留白名单、本应用和系统应用</string>
 
     <string name="app_container_configure">配置 直播预览</string>
     <string name="app_container_configure_desc">设置 lemon-TV 的直播地址；预览直接嵌入桌面应用容器卡片，不再启动第三方 Activity 到容器窗口。</string>
@@ -84,6 +86,12 @@
     <string name="controls_override_back_desc">防止返回键关闭启动器</string>
     <string name="controls_start_boot">开机/更新后启动</string>
     <string name="controls_start_boot_desc">开机或应用更新后几秒内安全打开 柠檬桌面</string>
+    <string name="controls_boot_apps">开机启动应用</string>
+    <string name="controls_boot_apps_desc">已选择 %1$d 个应用，仅在设备开机进入桌面后自动启动。</string>
+    <string name="controls_boot_apps_dialog_title">选择开机启动应用</string>
+    <string name="controls_boot_apps_dialog_hint">可勾选任意已安装且带启动界面的应用。设备开机进入桌面后将依次唤起所选应用。</string>
+    <string name="controls_boot_apps_saved">开机启动应用列表已保存</string>
+    <string name="controls_boot_apps_empty">未找到可启动的应用</string>
     <string name="controls_auto_wake">唤醒后自动打开</string>
     <string name="controls_auto_wake_desc">屏保或休眠结束后尝试返回 柠檬桌面</string>
     <string name="controls_accessibility">无障碍后备方案</string>

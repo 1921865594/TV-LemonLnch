@@ -45,6 +45,8 @@
     <string name="auto_clean_whitelist_desc">Select apps that will NOT be killed</string>
     <string name="auto_clean_whitelist_title">Select apps to keep alive</string>
     <string name="auto_clean_whitelist_saved">Whitelist saved</string>
+    <string name="auto_clean_now">Clean memory now</string>
+    <string name="auto_clean_now_desc">Stop eligible third-party apps now; keep the whitelist, this launcher and system apps</string>
     <string name="common_download">Download</string>
     <string name="common_cancel">Cancel</string>
     <string name="app_container_title">TV Live Preview</string>
@@ -78,6 +80,12 @@
     <string name="controls_override_back_desc">Prevents Back from closing the launcher</string>
     <string name="controls_start_boot">Start on boot / update</string>
     <string name="controls_start_boot_desc">Safely open LemonLnch a few seconds after boot or app update</string>
+    <string name="controls_boot_apps">Boot apps</string>
+    <string name="controls_boot_apps_desc">%1$d apps selected. They open only after the device boots into this launcher.</string>
+    <string name="controls_boot_apps_dialog_title">Select apps to start on boot</string>
+    <string name="controls_boot_apps_dialog_hint">Choose any installed app with a launch screen. Selected apps open after the launcher appears at device startup.</string>
+    <string name="controls_boot_apps_saved">Boot app list saved</string>
+    <string name="controls_boot_apps_empty">No launchable apps were found</string>
     <string name="controls_auto_wake">Auto open after wake</string>
     <string name="controls_auto_wake_desc">Try to return to LemonLnch after screensaver or sleep ends</string>
     <string name="controls_accessibility">Accessibility fallback</string>
