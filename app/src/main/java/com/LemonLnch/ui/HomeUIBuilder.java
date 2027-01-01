@@ -52,6 +52,11 @@ import java.util.Map;
 import java.util.Set;
 
 public class HomeUIBuilder {
+    // Dock geometry is fixed and intentionally independent from the app-list grid settings.
+    private static final int DOCK_SLOT_COUNT = 5;
+    private static final int DOCK_SLOT_GAP_DP = 6;
+    private static final int DOCK_HEIGHT_DP = 110;
+
     private final MainActivity activity;
 
     private FrameLayout page1;
@@ -114,7 +119,7 @@ public class HomeUIBuilder {
 
         if (!activity.prefs.getBoolean("hide_featured", false)) {
             dockView = buildDock();
-            FrameLayout.LayoutParams dockLp = new FrameLayout.LayoutParams(-1, activity.dp(110), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            FrameLayout.LayoutParams dockLp = new FrameLayout.LayoutParams(-1, activity.dp(DOCK_HEIGHT_DP), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
             dockLp.bottomMargin = activity.dp(16);
             dockLp.leftMargin = activity.dp(activity.horizontalPaddingDp());
             dockLp.rightMargin = activity.dp(activity.horizontalPaddingDp());
@@ -155,6 +160,12 @@ public class HomeUIBuilder {
         activity.appsGrid.setPadding(0, activity.dp(14), 0, activity.dp(42));
         activity.appsGrid.setClipChildren(false);
         activity.appsGrid.setClipToPadding(false);
+        activity.appsGrid.addOnLayoutChangeListener((v, left, top, right, bottom,
+                                                     oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left > 0 && activity.appManager != null) {
+                activity.appManager.onAppsGridLayoutChanged();
+            }
+        });
         content.addView(activity.appsGrid, new LinearLayout.LayoutParams(-1, -2));
 
         root.addView(page1, new FrameLayout.LayoutParams(-1, -1));
@@ -279,8 +290,11 @@ public class HomeUIBuilder {
             page2.setTranslationY(0f);
             page1.setVisibility(showPage1 ? View.VISIBLE : View.GONE);
             page2.setVisibility(showPage1 ? View.GONE : View.VISIBLE);
-            if (showPage1 && activity.previewCardController != null) {
-                activity.previewCardController.setHomePageVisible(true);
+            if (showPage1) {
+                normalizeDockAfterPageReturn();
+                if (activity.previewCardController != null) {
+                    activity.previewCardController.setHomePageVisible(true);
+                }
             }
         } else {
             // 短距离纵向滑入 + 淡入，避免对整个页面做缩放或昂贵的复杂转场。
@@ -302,6 +316,7 @@ public class HomeUIBuilder {
                         if (generation == pageSwitchGeneration) {
                             incoming.setAlpha(1f);
                             incoming.setTranslationY(0f);
+                            if (showPage1) normalizeDockAfterPageReturn();
                         }
                     })
                     .start();
@@ -347,6 +362,16 @@ public class HomeUIBuilder {
 
     boolean isShowingAppsPage() {
         return !isPage1;
+    }
+
+    boolean isShowingHomePage() {
+        return isPage1 && page1 != null && page1.getVisibility() == View.VISIBLE;
+    }
+
+    /** The only pages eligible for automatic cleanup are the two launcher desktop pages. */
+    boolean isShowingEligibleDesktopPage() {
+        if (isShowingHomePage()) return true;
+        return !isPage1 && page2 != null && page2.getVisibility() == View.VISIBLE;
     }
 
     void focusAppContainerCard() {
@@ -510,8 +535,11 @@ public class HomeUIBuilder {
         int marginRight = activity.dp(10);
 
         TextClock clock = new TextClock(activity);
-        clock.setFormat12Hour("h:mm");
-        clock.setFormat24Hour(activity.prefs.getBoolean("use_24h", true) ? "HH:mm" : "h:mm");
+        String selectedClockFormat = activity.prefs.getBoolean("use_24h", true) ? "HH:mm" : "h:mm a";
+        // TextClock chooses one formatter based on the device-wide time setting.
+        // Set both formatters so the launcher's own 24-hour preference always wins.
+        clock.setFormat12Hour(selectedClockFormat);
+        clock.setFormat24Hour(selectedClockFormat);
         clock.setGravity(Gravity.CENTER);
         clock.setTextColor(Color.WHITE);
         clock.setTextSize(activity.screenWidthDp < 600 ? 18 : 24);
@@ -526,7 +554,7 @@ public class HomeUIBuilder {
 
         // ===== 火箭按钮（清理内存） =====
         View rocketButton = imageIconChip(R.drawable.ic_rocket, 24, Color.WHITE);
-        rocketButton.setOnClickListener(v -> activity.memoryCleaner.cleanMemory(true, null));
+        rocketButton.setOnClickListener(v -> activity.cleanMemoryAndRestorePreview(true));
         LinearLayout.LayoutParams rocketLp = new LinearLayout.LayoutParams(chipWidth, chipHeight);
         rocketLp.rightMargin = marginRight;
         top.addView(rocketButton, rocketLp);
@@ -769,26 +797,51 @@ public class HomeUIBuilder {
         reloadDockCache();
         LinearLayout dock = new LinearLayout(activity);
         dock.setOrientation(LinearLayout.HORIZONTAL);
-        dock.setGravity(Gravity.CENTER);
-        dock.setClipChildren(false);
-        dock.setClipToPadding(false);
+        dock.setGravity(Gravity.CENTER_VERTICAL);
+        dock.setWeightSum(DOCK_SLOT_COUNT);
+        dock.setClipChildren(true);
+        dock.setClipToPadding(true);
 
-        int slotCount = 5;
-        int slotMargin = activity.dp(6);
-        int slotWidth = (activity.getResources().getDisplayMetrics().widthPixels
-                - activity.dp(activity.horizontalPaddingDp() * 2) - slotMargin * (slotCount - 1)) / slotCount;
-        int slotHeight = activity.dp(110);
-
+        int slotMargin = activity.dp(DOCK_SLOT_GAP_DP);
+        int slotHeight = activity.dp(DOCK_HEIGHT_DP);
         dockSlots.clear();
-        for (int i = 0; i < slotCount; i++) {
-            View slot = createDockSlot(i, slotWidth, slotHeight);
+        for (int i = 0; i < DOCK_SLOT_COUNT; i++) {
+            View slot = createDockSlot(i);
             if (i == 0) firstDockSlot = slot;
             dockSlots.add(slot);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(slotWidth, slotHeight);
+            // Android's weight allocator divides the measured Dock content width evenly
+            // on every layout pass. There is no cached pixel width to become stale when
+            // page 1 is hidden, animated, or restored.
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, slotHeight, 1f);
             if (i > 0) lp.leftMargin = slotMargin;
             dock.addView(slot, lp);
         }
         return dock;
+    }
+
+    /** Restore Dock transforms only; never modify slot LayoutParams during page return. */
+    private void normalizeDockAfterPageReturn() {
+        final View currentDock = dockView;
+        if (currentDock == null) return;
+        currentDock.animate().cancel();
+        currentDock.setAlpha(1f);
+        currentDock.setTranslationX(0f);
+        currentDock.setTranslationY(0f);
+        currentDock.setScaleX(1f);
+        currentDock.setScaleY(1f);
+        currentDock.requestLayout();
+        for (View slot : dockSlots) {
+            if (slot == null) continue;
+            slot.animate().cancel();
+            slot.setAlpha(1f);
+            slot.setTranslationX(0f);
+            slot.setTranslationY(0f);
+            slot.setScaleX(1f);
+            slot.setScaleY(1f);
+            slot.setPivotX(slot.getWidth() / 2f);
+            slot.setPivotY(slot.getHeight() / 2f);
+            slot.requestLayout();
+        }
     }
 
     public void refreshDock() {
@@ -798,14 +851,14 @@ public class HomeUIBuilder {
         page1.removeView(dockView);
         dockView = buildDock();
 
-        FrameLayout.LayoutParams dockLp = new FrameLayout.LayoutParams(-1, activity.dp(110), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        FrameLayout.LayoutParams dockLp = new FrameLayout.LayoutParams(-1, activity.dp(DOCK_HEIGHT_DP), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         dockLp.bottomMargin = activity.dp(16);
         dockLp.leftMargin = activity.dp(activity.horizontalPaddingDp());
         dockLp.rightMargin = activity.dp(activity.horizontalPaddingDp());
         page1.addView(dockView, dockLp);
     }
 
-    private View createDockSlot(final int index, int width, int height) {
+    private View createDockSlot(final int index) {
         final String packageName = activity.prefs.getString("dock_slot_" + index, "");
         final MainActivity.AppEntry app = findAppByPackage(packageName);
 
@@ -813,64 +866,57 @@ public class HomeUIBuilder {
         slot.setFocusable(true);
         slot.setClickable(true);
         slot.setBackgroundColor(Color.TRANSPARENT);
-        slot.setClipChildren(false);
-        slot.setClipToPadding(false);
+        // Register before the first focus event so MainActivity's global focus listener
+        // cannot apply its default 1.09x scale to this fixed Dock slot.
+        FocusEffects.disableScale(slot);
+        slot.setClipChildren(true);
+        slot.setClipToPadding(true);
 
-        // Every Dock item uses the same wide icon tile with its title underneath.
-        // Never place an app name on the right side of the icon tile.
-        int cardWidth = Math.max(activity.dp(56), width - activity.dp(6));
-        int cardHeight = Math.max(activity.dp(62),
-                Math.min(activity.dp(80), height - activity.dp(30)));
+        // The artwork occupies the exact slot rectangle: no top/bottom inset and no
+        // spare area that can become visible when the launcher page is remeasured.
         FrameLayout card = new FrameLayout(activity);
-        card.setClipToOutline(true);
+        card.setClipToOutline(false);
         card.setClipChildren(true);
         card.setClipToPadding(true);
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
-                cardWidth, cardHeight, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        cardLp.topMargin = activity.dp(2);
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER);
         slot.addView(card, cardLp);
-
-        TextView label = new TextView(activity);
-        label.setText(app != null ? app.label : "添加应用");
-        label.setTextColor(Color.WHITE);
-        label.setTextSize(13);
-        label.setTypeface(Typeface.DEFAULT_BOLD);
-        label.setGravity(Gravity.CENTER);
-        label.setSingleLine(true);
-        label.setMaxLines(1);
-        label.setEllipsize(TextUtils.TruncateAt.END);
-        label.setShadowLayer(activity.dp(2), 0, activity.dp(1), Color.BLACK);
-        FrameLayout.LayoutParams labelLp = new FrameLayout.LayoutParams(
-                -1, activity.dp(23), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        labelLp.leftMargin = activity.dp(2);
-        labelLp.rightMargin = activity.dp(2);
-        labelLp.bottomMargin = activity.dp(1);
-        slot.addView(label, labelLp);
 
         if (app != null) {
             if (app.banner != null) {
+                // Keep the rounded clipping for wide banner artwork; ordinary app icons
+                // use the unclipped path below so their bottom edge is never cut off.
+                card.setClipToOutline(true);
                 // TV banner artwork fills the same wide rectangle as every other Dock item.
                 card.setBackgroundResource(R.drawable.app_card_banner);
                 card.setForeground(activity.getResources().getDrawable(R.drawable.app_card_banner_foreground));
                 ImageView banner = new ImageView(activity);
-                banner.setImageDrawable(app.banner);
-                banner.setScaleType(ImageView.ScaleType.FIT_XY);
-                card.addView(banner, new FrameLayout.LayoutParams(-1, -1));
+                banner.setImageDrawable(activity.appManager.loadAppBanner(app));
+                // Center-crop banner artwork into the exact slot bounds: preserve its
+                // aspect ratio while covering the whole tile instead of leaving an
+                // unused strip or stretching the source artwork non-uniformly.
+                banner.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                banner.setAdjustViewBounds(false);
+                card.addView(banner, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
             } else {
-                // Apps without a TV banner still get the same wide tile; only the icon
-                // is centered in it, while the app title remains underneath the tile.
+                // Apps without a TV banner use the full Dock tile for the app icon.
                 Drawable appIcon = activity.appManager.loadAppIcon(activity.getPackageManager(), app);
                 int baseColor = app.iconDominantColor != Integer.MIN_VALUE
                         ? app.iconDominantColor : activity.appManager.dominantColor(appIcon);
                 card.setBackground(activity.appManager.buildIconCardBackground(baseColor));
 
-                int iconSize = Math.min(activity.dp(68), cardHeight - activity.dp(10));
                 ImageView icon = new ImageView(activity);
                 icon.setImageDrawable(appIcon);
                 icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(
-                        iconSize, iconSize, Gravity.CENTER);
-                card.addView(icon, iconLp);
+                icon.setAdjustViewBounds(false);
+                // Match the complete card bounds. FIT_CENTER preserves the icon's
+                // aspect ratio while maximizing its size without cutting off artwork.
+                card.addView(icon, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT));
             }
         } else {
             card.setBackgroundResource(R.drawable.app_card);
@@ -900,7 +946,10 @@ public class HomeUIBuilder {
             return true;
         });
 
-        slot.setOnFocusChangeListener((v, hasFocus) -> animateFocus(v, hasFocus, 1.08f));
+        // Keep the artwork geometry stable while navigating with a remote. The focus
+        // ring remains visible, but the slot itself is never scaled beyond its bounds.
+        slot.setOnFocusChangeListener((v, hasFocus) ->
+                FocusEffects.applyWithoutScale(v, hasFocus, activity));
 
         slot.setOnKeyListener((v, keyCode, event) -> {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {

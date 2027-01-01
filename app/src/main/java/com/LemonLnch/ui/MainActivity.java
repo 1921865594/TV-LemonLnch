@@ -9,6 +9,7 @@ import android.app.PendingIntent;
 import android.app.ProgressDialog;
 import android.app.role.RoleManager;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -17,9 +18,11 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.PackageInstaller;
 import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.content.ContentValues;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -36,6 +39,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.media.MediaMetadataRetriever;
+import android.media.MediaScannerConnection;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
 import android.net.Network;
@@ -82,6 +86,7 @@ import com.LemonLnch.service.HomeAccessibilityService;
 import com.LemonLnch.service.KeepAliveService;
 import com.LemonLnch.service.PackageChangedReceiver;
 import com.LemonLnch.system.RootShell;
+import com.LemonLnch.service.BootReceiver;
 import com.weekd.miracastreceiver.discovery.DeviceInfoProvider;
 import com.weekd.miracastreceiver.service.CastReceiverService;
 import com.weekd.miracastreceiver.service.ReceiverStatus;
@@ -95,6 +100,7 @@ import com.google.zxing.common.BitMatrix;
 import com.google.zxing.qrcode.QRCodeWriter;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -126,6 +132,10 @@ public class MainActivity extends Activity {
     private static final int CURRENT_VERSION_CODE = 60;
     private static final int REQ_CAST_PERMISSIONS = 103;
     private static final int REQ_UPDATE_INSTALL_PERMISSION = 104;
+    private static final int REQ_TRANSFER_INSTALL_PERMISSION = 105;
+    private static final int REQ_UPDATE_INSTALL_RESULT = 106;
+    private static final int REQ_TRANSFER_INSTALL_RESULT = 107;
+    private static final int REQ_MANAGE_ALL_FILES_ACCESS = 108;
     static final int SCREEN_CAST_PORT = 7236; // Miracast RTSP control port
 
     SharedPreferences prefs;
@@ -145,6 +155,8 @@ public class MainActivity extends Activity {
     // asks for storage/notification/Bluetooth permissions during onCreate; do not race
     // the receiver's location/nearby-device request against those dialogs.
     private boolean permissionRequestInFlight = false;
+    private boolean waitingForAllFilesAccess = false;
+    private boolean allFilesAccessPromptShown = false;
     private boolean castPermissionRetryScheduled = false;
     private boolean castOverlayPromptShown = false;
     VideoWallpaperView currentVideoBackground;
@@ -179,6 +191,8 @@ public class MainActivity extends Activity {
     MemoryCleaner memoryCleaner;
 
     private boolean hasBeenResumedBefore = false;
+    private boolean activityResumed = false;
+    private boolean bootAppsLaunchScheduled = false;
     private boolean appChangesReceiverRegistered = false;
     private final BroadcastReceiver appChangesReceiver = new BroadcastReceiver() {
         @Override
@@ -193,6 +207,8 @@ public class MainActivity extends Activity {
     private FileTransferServer fileTransferServer;
     private final Object wallpaperFileLock = new Object();
     private volatile boolean customWallpaperChangedViaTransfer = false;
+    /** File-transfer UI overlays the desktop, so it must block automatic memory cleanup. */
+    private boolean fileTransferDialogShowing = false;
     private ListView fileListView;
     private final List<TransferItem> transferFiles = new ArrayList<>();
     private SharedPreferences transferPrefs;
@@ -204,7 +220,9 @@ public class MainActivity extends Activity {
     private String activeSettingsSection;
     private AppUpdateManager.ReleaseInfo availableAppUpdate;
     private Uri pendingDownloadedUpdate;
+    private Uri pendingTransferInstall;
     private ProgressDialog updateDownloadDialog;
+    private boolean installCompletionMonitorScheduled = false;
 
     @Override
     protected void attachBaseContext(Context newBase) {
@@ -249,7 +267,7 @@ public class MainActivity extends Activity {
 
         appShortcutManager = new AppShortcutManager(this);
         memoryCleaner = new MemoryCleaner(this);
-
+        cleanupLegacySharedFileTransferSession();
         appManager = new AppManager(this);
         homeUIBuilder = new HomeUIBuilder(this);
         settingsUIBuilder = new SettingsUIBuilder(this);
@@ -260,6 +278,7 @@ public class MainActivity extends Activity {
 
         enterImmersiveMode();
         showHome();
+        scheduleSelectedBootApps(getIntent());
         if (prefs.getBoolean("screen_cast_enabled", false)) {
             statusHandler.postDelayed(this::ensureCastReceiverStartup, 350);
         }
@@ -285,6 +304,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        activityResumed = false;
         unregisterAppChangesReceiver();
         if (previewCardController != null) previewCardController.onPause();
         stopVideoBackground();
@@ -345,11 +365,30 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
         AppLog.i("Launcher MainActivity onResume");
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             AppLog.onExternalStoragePermissionChanged(this);
         }
         AppLog.logPermissionSnapshot(this, "MainActivity.onResume");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            AppLog.i("SPECIAL_PERMISSION stage=MainActivity.onResume name=MANAGE_EXTERNAL_STORAGE state=%s",
+                    hasAllFilesAccess() ? "GRANTED" : "DENIED");
+        }
+        // Check before resuming installers, receivers or file-management flows. If the
+        // user revoked all-files access while the launcher was backgrounded, return to
+        // the authorization screen before touching shared Download files again.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !hasAllFilesAccess()) {
+            AppLog.w("All-files access missing on resume; waiting=%s promptShown=%s",
+                    waitingForAllFilesAccess, allFilesAccessPromptShown);
+            if (!waitingForAllFilesAccess && !allFilesAccessPromptShown) {
+                openAllFilesAccessSettings();
+            }
+            return;
+        }
+        resumePendingInstallerPermissionFlow();
+        processPendingApkInstallResult();
+        scheduleInstallCompletionMonitor();
         registerAppChangesReceiver();
         enterImmersiveMode();
         // Video wallpaper is stopped in onPause to release its decoder; recreate the home
@@ -384,13 +423,14 @@ public class MainActivity extends Activity {
             }
         }
 
-        if (memoryCleaner != null && memoryCleaner.isAutoCleanEnabled()) {
-            if (hasBeenResumedBefore) {
-                statusHandler.postDelayed(() -> memoryCleaner.cleanMemory(true, null), 500);
-            } else {
-                hasBeenResumedBefore = true;
-            }
+        // Automatic memory cleanup is allowed only on the launcher's two desktop pages:
+        // page 1 (home) and page 2 (apps list). Settings, weather details, transfer,
+        // update/download and every other screen must never trigger it.
+        if (memoryCleaner != null && memoryCleaner.isAutoCleanEnabled()
+                && hasBeenResumedBefore) {
+            statusHandler.postDelayed(() -> runAutoMemoryCleanupOnDesktopPages("activity-resume"), 500L);
         }
+        hasBeenResumedBefore = true;
     }
 
     private void registerAppChangesReceiver() {
@@ -425,11 +465,73 @@ public class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        // BootReceiver deliberately sends a few delayed launch retries for TV firmware
+        // that is slow to expose the HOME launcher. Do not rebuild the already-visible
+        // desktop for each duplicate intent: rebuilding destroys the preview Surface and
+        // can cancel the companion-player bootstrap while the first live stream is starting.
+        boolean alreadyAtHomeDesktop = !showingSettings && !showingWeatherDetails
+                && homeUIBuilder != null && !homeUIBuilder.isShowingAppsPage();
         setIntent(intent);
-        showingSettings = false;
-        showingWeatherDetails = false;
-        showHome();
+        if (!alreadyAtHomeDesktop) {
+            showingSettings = false;
+            showingWeatherDetails = false;
+            showHome();
+        } else if (isLivePreviewEnabled() && previewCardController != null) {
+            previewCardController.ensureServiceStarted();
+        }
         enterImmersiveMode();
+        scheduleSelectedBootApps(intent);
+    }
+
+    /**
+     * Open configured apps only when this activity was started by a real boot broadcast.
+     * Normal launcher opens, wake events and app updates never carry the boot-entry extra.
+     */
+    private void scheduleSelectedBootApps(Intent launchIntent) {
+        if (bootAppsLaunchScheduled || launchIntent == null
+                || !launchIntent.getBooleanExtra(BootReceiver.EXTRA_BOOT_ENTRY, false)
+                || prefs == null
+                || !prefs.getBoolean("boot_apps_launch_pending", false)) return;
+
+        // Consume the one-shot before posting callbacks so BOOT_COMPLETED/QUICKBOOT retry
+        // intents cannot enqueue a second copy of the app sequence.
+        prefs.edit().putBoolean("boot_apps_launch_pending", false).apply();
+        bootAppsLaunchScheduled = true;
+
+        Set<String> selected = new HashSet<>(prefs.getStringSet(
+                "boot_start_apps", Collections.<String>emptySet()));
+        selected.remove(getPackageName());
+        if (selected.isEmpty()) return;
+
+        List<String> packages = new ArrayList<>(selected);
+        Collections.sort(packages);
+        // BootReceiver retries the Home launch for up to 3.2 seconds. Wait until those
+        // retries have finished so they cannot bring the launcher back over a started app.
+        statusHandler.postDelayed(() -> {
+            for (int i = 0; i < packages.size(); i++) {
+                final String packageName = packages.get(i);
+                statusHandler.postDelayed(() -> launchSelectedBootApp(packageName), i * 1400L);
+            }
+        }, 5000L);
+    }
+
+    private void launchSelectedBootApp(String packageName) {
+        if (isFinishing() || TextUtils.isEmpty(packageName)
+                || !prefs.getBoolean("start_on_boot", true)) return;
+        try {
+            PackageManager pm = getPackageManager();
+            Intent launch = pm.getLeanbackLaunchIntentForPackage(packageName);
+            if (launch == null) launch = pm.getLaunchIntentForPackage(packageName);
+            if (launch == null) {
+                AppLog.w("Skipping boot app without a launch activity: %s", packageName);
+                return;
+            }
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            AppLog.i("Launching selected boot app: %s", packageName);
+            startActivity(launch);
+        } catch (Exception error) {
+            AppLog.e(error, "Could not launch selected boot app: " + packageName);
+        }
     }
 
     @Override
@@ -528,15 +630,42 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_UPDATE_INSTALL_PERMISSION) {
-            Uri apkUri = pendingDownloadedUpdate;
-            pendingDownloadedUpdate = null;
-            if (apkUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    && getPackageManager().canRequestPackageInstalls()) {
-                installDownloadedUpdate(apkUri);
-            } else if (apkUri != null) {
-                toast(getString(R.string.update_install_permission_denied));
+        if (requestCode == REQ_MANAGE_ALL_FILES_ACCESS) {
+            waitingForAllFilesAccess = false;
+            if (hasAllFilesAccess()) {
+                allFilesAccessPromptShown = false;
+                AppLog.i("MANAGE_EXTERNAL_STORAGE granted by user");
+                requestNecessaryPermissions();
+            } else {
+                AppLog.w("User returned without granting MANAGE_EXTERNAL_STORAGE");
+                showAllFilesAccessRequiredDialog();
             }
+            return;
+        }
+        if (requestCode == REQ_UPDATE_INSTALL_PERMISSION
+                || requestCode == REQ_TRANSFER_INSTALL_PERMISSION
+                || requestCode == REQ_UPDATE_INSTALL_RESULT
+                || requestCode == REQ_TRANSFER_INSTALL_RESULT) {
+            int installerStatus = data == null ? Integer.MIN_VALUE
+                    : data.getIntExtra(PackageInstaller.EXTRA_STATUS, Integer.MIN_VALUE);
+            String installerMessage = data == null ? null
+                    : data.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+            AppLog.i("Installer Activity result requestCode=%d resultCode=%d status=%d message=%s sdk=%d",
+                    requestCode, resultCode, installerStatus,
+                    installerMessage == null ? "" : installerMessage, Build.VERSION.SDK_INT);
+        }
+        if (requestCode == REQ_UPDATE_INSTALL_PERMISSION
+                || requestCode == REQ_TRANSFER_INSTALL_PERMISSION) {
+            // The APK has already been copied into app-private cache before Settings
+            // was opened. Continue from that staged file instead of reopening the
+            // original Download/MediaStore URI or staging it a second time.
+            pendingDownloadedUpdate = null;
+            pendingTransferInstall = null;
+            resumePendingInstallerPermissionFlow(requestCode == REQ_UPDATE_INSTALL_PERMISSION);
+            return;
+        }
+        if (requestCode == REQ_UPDATE_INSTALL_RESULT || requestCode == REQ_TRANSFER_INSTALL_RESULT) {
+            handleLegacyInstallerActivityResult(requestCode, resultCode, data);
             return;
         }
         if (requestCode == REQ_HOME_ROLE) {
@@ -560,6 +689,419 @@ public class MainActivity extends Activity {
             toast(getString(R.string.theme_custom_video_applied));
             showSettings(getString(R.string.section_theme));
         }
+    }
+
+    /**
+     * Run a user-initiated or desktop-page memory cleanup and restore live preview.
+     * APK installation is intentionally not coupled to MemoryCleaner by any lock.
+     */
+    void cleanMemoryAndRestorePreview(boolean showToast) {
+        if (memoryCleaner == null) return;
+        final boolean previewEnabledAtStart = isLivePreviewEnabled();
+        memoryCleaner.cleanMemory(showToast, freedMb -> {
+            if (previewEnabledAtStart && isLivePreviewEnabled() && previewCardController != null) {
+                previewCardController.onMemoryCleanFinished();
+            }
+        });
+    }
+
+    /** True only while the launcher is visible on desktop page 1 or page 2. */
+    private boolean isLauncherDesktopPageVisibleForAutoCleanup() {
+        return activityResumed && !isFinishing() && !isDestroyed()
+                && !showingSettings && !showingWeatherDetails
+                && !fileTransferDialogShowing
+                && homeUIBuilder != null
+                && homeUIBuilder.isShowingEligibleDesktopPage();
+    }
+
+    private String getAutoCleanupDesktopPageName() {
+        if (!isLauncherDesktopPageVisibleForAutoCleanup()) return "not-desktop";
+        return homeUIBuilder.isShowingAppsPage() ? "apps-page-2" : "home-page-1";
+    }
+
+    /** Automatic cleanup is controlled only by the currently visible desktop page. */
+    private void runAutoMemoryCleanupOnDesktopPages(String reason) {
+        if (memoryCleaner == null || !memoryCleaner.isAutoCleanEnabled()
+                || !isLauncherDesktopPageVisibleForAutoCleanup()) {
+            AppLog.i("Automatic memory cleanup skipped reason=%s desktopPage=%s settings=%s weather=%s",
+                    reason, getAutoCleanupDesktopPageName(), showingSettings, showingWeatherDetails);
+            return;
+        }
+        AppLog.i("Automatic memory cleanup allowed on launcher desktop page=%s reason=%s",
+                getAutoCleanupDesktopPageName(), reason);
+        cleanMemoryAndRestorePreview(true);
+    }
+
+    /**
+     * Starts an APK operation immediately. There is no persistent install flag,
+     * no single-install gate, and no dependency on MemoryCleaner.
+     */
+    private void executeApkInstallEntry(String flow, Runnable startInstall) {
+        if (startInstall == null) return;
+        AppLog.i("Starting APK operation independently flow=%s", flow);
+        try {
+            startInstall.run();
+        } catch (Throwable error) {
+            AppLog.e(error, "Unable to start APK operation flow=%s", flow);
+            toast("无法启动安装流程：" + (error.getMessage() == null
+                    ? error.getClass().getSimpleName() : error.getMessage()));
+            finishApkInstallAttempt("start-exception:" + flow);
+        }
+    }
+
+    /** Records completion feedback; it has no effect on whether another install can start. */
+    private void finishApkInstallAttempt(String reason) {
+        AppLog.i("APK install attempt ended: %s", reason);
+        scheduleInstallCompletionMonitor();
+    }
+
+    /**
+     * One-time migration from old builds that stored File Transfer's PackageInstaller
+     * session in the updater's preference keys. This clears only that legacy record and
+     * abandons its old system session asynchronously. It never waits, gates, or blocks
+     * a new update or File Transfer installation.
+     */
+    private void cleanupLegacySharedFileTransferSession() {
+        if (prefs == null) return;
+        String oldStage = prefs.getString("apk_installer_stage", "");
+        boolean oldWasFileTransfer = !prefs.getBoolean("apk_pending_install_is_update", true)
+                || (oldStage != null && oldStage.startsWith("file_transfer_"));
+        if (!oldWasFileTransfer) return;
+
+        int oldSessionId = prefs.getInt("apk_install_package_session_id", -1);
+        String stagedPath = prefs.getString("apk_pending_installer_cache_path", null);
+        prefs.edit()
+                .remove("apk_install_package_session_id")
+                .remove("apk_pending_install_uri")
+                .remove("apk_pending_install_is_update")
+                .remove("apk_pending_target_package")
+                .remove("apk_pending_target_version_code")
+                .remove("apk_pending_target_previous_version_code")
+                .remove("apk_pending_previous_version_code")
+                .remove("apk_pending_started_at")
+                .remove("apk_pending_installer_cache_path")
+                .remove("apk_system_installer_launched_at")
+                .remove("apk_system_installer_last_launch_at")
+                .remove("apk_pending_user_action_launched_session_id")
+                .remove("apk_installer_stage")
+                .apply();
+
+        if (!TextUtils.isEmpty(stagedPath)) {
+            try {
+                File staged = new File(stagedPath).getCanonicalFile();
+                File cacheRoot = getCacheDir().getCanonicalFile();
+                if (staged.getPath().startsWith(cacheRoot.getPath() + File.separator)
+                        && staged.isFile()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    staged.delete();
+                }
+            } catch (Exception error) {
+                AppLog.w(error, "Unable to delete obsolete legacy File Transfer APK cache");
+            }
+        }
+
+        if (oldSessionId >= 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            new Thread(() -> {
+                try {
+                    getPackageManager().getPackageInstaller().abandonSession(oldSessionId);
+                    AppLog.i("Abandoned obsolete File Transfer session from old shared state id=%d; new installs remain unrestricted",
+                            oldSessionId);
+                } catch (Exception error) {
+                    AppLog.w(error, "Unable to abandon obsolete legacy File Transfer session id=%d",
+                            oldSessionId);
+                }
+            }, "LemonLnch-CleanupLegacyTransferSession").start();
+        } else {
+            AppLog.i("Cleared obsolete shared File Transfer install metadata; no app install lock is used");
+        }
+    }
+
+    private void recordInstallerStage(String stage) {
+        AppLog.i("APK installer stage=%s", stage == null ? "unknown" : stage);
+        if (prefs != null) {
+            prefs.edit().putString("apk_installer_last_stage", stage == null ? "unknown" : stage).apply();
+        }
+    }
+
+    /**
+     * Records file-transfer installation progress separately from self-update progress.
+     * This is diagnostic state only: it never blocks, locks, or serializes any install.
+     */
+    private void recordFileTransferInstallerStage(String stage) {
+        String safeStage = TextUtils.isEmpty(stage) ? "unknown" : stage;
+        AppLog.i("File-transfer installer stage=%s", safeStage);
+        if (prefs != null) {
+            prefs.edit()
+                    .putString("file_transfer_apk_installer_stage", safeStage)
+                    .apply();
+        }
+    }
+
+    private void processPendingApkInstallResult() {
+        if (!activityResumed || prefs == null) return;
+        StringBuilder messages = new StringBuilder();
+        if (prefs.getBoolean("apk_install_result_pending", false)) {
+            String message = prefs.getString("apk_install_result_message", "更新安装流程已结束");
+            prefs.edit().putBoolean("apk_install_result_pending", false)
+                    .remove("apk_install_result_message").remove("apk_install_result_is_update").apply();
+            setAppUpdateStatus(message);
+            messages.append("应用更新：").append(message);
+            AppLog.i("Deferred self-update installer result: %s", message);
+        }
+        if (prefs.getBoolean("file_transfer_apk_install_result_pending", false)) {
+            String message = prefs.getString("file_transfer_apk_install_result_message", "文件快传安装流程已结束");
+            prefs.edit().putBoolean("file_transfer_apk_install_result_pending", false)
+                    .remove("file_transfer_apk_install_result_message").apply();
+            if (messages.length() > 0) messages.append("\n\n");
+            messages.append("文件快传：").append(message);
+            AppLog.i("Deferred file-transfer installer result: %s", message);
+        }
+        if (messages.length() > 0) showInstallerResultDialog(messages.toString());
+    }
+
+
+    private void showInstallerResultDialog(String message) {
+        if (isFinishing() || isDestroyed()) return;
+        new AlertDialog.Builder(this)
+                .setTitle(message != null && message.contains("成功") ? "安装成功" : "安装结果")
+                .setMessage(message == null ? "安装流程已结束" : message)
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
+    }
+
+    private void scheduleInstallCompletionMonitor() {
+        if (installCompletionMonitorScheduled || isFinishing() || isDestroyed()) return;
+        installCompletionMonitorScheduled = true;
+        statusHandler.postDelayed(() -> {
+            installCompletionMonitorScheduled = false;
+            if (!isFinishing() && !isDestroyed()) processPendingApkInstallResult();
+        }, 700L);
+    }
+
+    private void handleLegacyInstallerActivityResult(int requestCode, int resultCode, Intent data) {
+        final boolean isUpdate = requestCode == REQ_UPDATE_INSTALL_RESULT;
+        final int status = data == null ? Integer.MIN_VALUE
+                : data.getIntExtra(PackageInstaller.EXTRA_STATUS, Integer.MIN_VALUE);
+        final String systemMessage = data == null ? null
+                : data.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+        final long previousVersion = prefs == null ? -1L
+                : prefs.getLong(isUpdate ? "apk_pending_previous_version_code"
+                        : "file_transfer_apk_previous_version_code", -1L);
+
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION && data != null) {
+            Intent confirmation;
+            try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    confirmation = data.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
+                } else {
+                    //noinspection deprecation
+                    confirmation = data.getParcelableExtra(Intent.EXTRA_INTENT);
+                }
+            } catch (Exception ignored) {
+                confirmation = null;
+            }
+            if (confirmation != null) {
+                try {
+                    recordInstallerStage("system_installer_waiting_for_confirmation");
+                    startActivity(confirmation);
+                    toast("请在系统安装器界面确认安装");
+                } catch (Exception error) {
+                    completeLegacyInstallerResult(requestCode, false,
+                            "无法打开系统安装确认界面：" + safeInstallError(error));
+                }
+            } else {
+                completeLegacyInstallerResult(requestCode, false,
+                        "系统安装器要求确认，但没有提供可启动的确认界面");
+            }
+            return;
+        }
+        if (status != Integer.MIN_VALUE) {
+            if (status == PackageInstaller.STATUS_SUCCESS) {
+                completeLegacyInstallerResult(requestCode, true,
+                        isUpdate ? "应用更新安装成功" : "应用安装成功");
+            } else {
+                completeLegacyInstallerResult(requestCode, false,
+                        buildPackageInstallerFailureMessage(status, systemMessage));
+            }
+            return;
+        }
+        if (resultCode == RESULT_OK) {
+            completeLegacyInstallerResult(requestCode, true,
+                    isUpdate ? "应用更新安装成功" : "应用安装成功");
+            return;
+        }
+
+        // Some Android TV/OEM installers return RESULT_CANCELED even after accepting
+        // the installation, or return before PackageManager publishes the new version.
+        // Never report that as failure until the installed package has been re-checked.
+        verifyLegacyInstallerResult(requestCode, resultCode, systemMessage,
+                previousVersion, 0);
+    }
+
+    private void verifyLegacyInstallerResult(int requestCode, int resultCode,
+                                             String systemMessage, long previousVersion,
+                                             int attempt) {
+        boolean isUpdate = requestCode == REQ_UPDATE_INSTALL_RESULT;
+        if (isUpdate && previousVersion >= 0L) {
+            long installedNow = getInstalledVersionCode();
+            if (installedNow > previousVersion) {
+                completeLegacyInstallerResult(requestCode, true,
+                        "应用更新安装成功（已检测到新版本 " + installedNow + "）");
+                return;
+            }
+        }
+
+        if (isExpectedInstallerPackageChangeObserved(isUpdate)) {
+            completeLegacyInstallerResult(requestCode, true,
+                    isUpdate ? "应用更新安装成功（系统已报告目标包替换）" : "应用安装成功（系统已报告目标包安装）");
+            return;
+        }
+
+        // Some vendor installers return RESULT_CANCELED on both successful completion
+        // and user cancellation. Give package broadcasts/version publication time and
+        // never equate RESULT_CANCELED alone with a failed or cancelled installation.
+        if (attempt < 7) {
+            long[] delays = {700L, 1000L, 1500L, 2000L, 2500L, 3000L, 3000L};
+            statusHandler.postDelayed(() -> verifyLegacyInstallerResult(requestCode,
+                    resultCode, systemMessage, previousVersion, attempt + 1), delays[attempt]);
+            return;
+        }
+
+        // Several OEM ACTION_VIEW installers resolve successfully but return an
+        // empty RESULT_CANCELED without ever showing the APK confirmation screen.
+        // For Android 5+ try one PackageInstaller session before reporting failure.
+        // The user still has to confirm the system UI; an explicit PackageInstaller
+        // STATUS_FAILURE_ABORTED is handled as a real cancellation by the callback.
+        if (isUpdate && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
+                && prefs != null
+                && !prefs.getBoolean("apk_legacy_session_fallback_attempted", false)) {
+            File staged = null;
+            String stagedPath = prefs.getString("apk_pending_installer_cache_path", null);
+            try {
+                if (!TextUtils.isEmpty(stagedPath)) {
+                    staged = new File(stagedPath).getCanonicalFile();
+                    File cacheRoot = getCacheDir().getCanonicalFile();
+                    if (!staged.getPath().startsWith(cacheRoot.getPath() + File.separator)
+                            || !staged.isFile() || staged.length() <= 0L) staged = null;
+                }
+                if (staged != null) {
+                    Uri stagedUri = FileProvider.getUriForFile(this,
+                            getPackageName() + ".fileprovider", staged);
+                    prefs.edit().putBoolean("apk_legacy_session_fallback_attempted", true).commit();
+                    recordInstallerStage(
+                            "package_installer_legacy_result_fallback");
+                    toast("系统安装器没有返回明确结果，正在切换系统兼容安装通道");
+                    AppLog.w("Legacy installer returned ambiguous result=%d; retrying once with PackageInstaller session",
+                            resultCode);
+                    new Thread(() -> installUpdateUsingPackageInstallerSession(stagedUri,
+                            "传统系统安装器没有返回明确安装结果", false),
+                            "LemonLnch-PackageInstallerLegacyFallback").start();
+                    return;
+                }
+            } catch (Exception fallbackError) {
+                AppLog.w(fallbackError, "Unable to start PackageInstaller fallback after legacy result");
+            }
+        }
+
+        String message;
+        if (!TextUtils.isEmpty(systemMessage)) {
+            message = "系统安装器返回信息：" + systemMessage.trim()
+                    + "。请核对应用是否已安装；未安装时可以重新尝试。";
+        } else if (isUpdate) {
+            message = "系统安装程序没有提供可确认的更新回执。请检查当前应用版本；未更新时可以重新尝试。";
+        } else {
+            message = "系统安装程序已返回，但没有检测到目标应用安装或更新。请确认是否在系统安装界面点击了‘安装’，并检查设备是否阻止了该 APK。";
+        }
+        completeLegacyInstallerResult(requestCode, false, message);
+    }
+
+    private void completeLegacyInstallerResult(int requestCode, boolean success, String message) {
+        final boolean isUpdate = requestCode == REQ_UPDATE_INSTALL_RESULT;
+        final String resultPendingKey = isUpdate
+                ? "apk_install_result_pending" : "file_transfer_apk_install_result_pending";
+        final String resultMessageKey = isUpdate
+                ? "apk_install_result_message" : "file_transfer_apk_install_result_message";
+        boolean transferResultAlreadyWritten = !isUpdate
+                && prefs.getBoolean("file_transfer_apk_result_written", false);
+        SharedPreferences.Editor editor = prefs.edit();
+        if (!transferResultAlreadyWritten) {
+            editor.putBoolean(resultPendingKey, true)
+                    .putString(resultMessageKey, message);
+            if (!isUpdate) editor.putBoolean("file_transfer_apk_result_written", true);
+        }
+        if (isUpdate) {
+            editor.putBoolean("apk_install_result_is_update", true)
+                    .remove("apk_pending_install_uri")
+                    .remove("apk_pending_install_is_update")
+                    .remove("apk_pending_previous_version_code")
+                    .remove("apk_pending_started_at")
+                    .remove("apk_pending_legacy_installer_failure")
+                    .remove("apk_legacy_session_fallback_attempted")
+                    .remove("apk_system_installer_launched_at")
+                    .remove("apk_system_installer_last_launch_at")
+                    .remove("apk_pending_user_action_launched_session_id")
+                    .remove("apk_expected_package_change_observed")
+                    .remove("apk_pending_target_package")
+                    .remove("apk_pending_target_version_code")
+                    .remove("apk_pending_target_previous_version_code")
+                    .remove("apk_install_package_session_id");
+        } else {
+            editor.remove("file_transfer_apk_pending_install_uri")
+                    .remove("file_transfer_apk_previous_version_code")
+                    .remove("file_transfer_apk_started_at")
+                    .remove("file_transfer_apk_system_installer_launched_at")
+                    .remove("file_transfer_apk_system_installer_action")
+                    .remove("file_transfer_apk_system_installer_component")
+                    .remove("file_transfer_apk_expected_package_change_observed")
+                    .remove("file_transfer_apk_target_package")
+                    .remove("file_transfer_apk_target_version_code")
+                    .remove("file_transfer_apk_target_previous_version_code")
+                    .remove("file_transfer_apk_install_package_session_id")
+                    .remove("file_transfer_apk_pending_user_action_launched_session_id")
+                    .remove("file_transfer_apk_system_installer_last_launch_at")
+                    .remove("file_transfer_apk_installer_stage");
+        }
+        editor.commit();
+        cleanupPendingInstallerCacheFile(isUpdate);
+        finishApkInstallAttempt(isUpdate
+                ? (success ? "self-update-result-success" : "self-update-result-failure")
+                : (success ? "file-transfer-result-success" : "file-transfer-result-failure"));
+        if (isUpdate) setAppUpdateStatus(message);
+        AppLog.i("System installer completed flow=%s success=%s message=%s",
+                isUpdate ? "self-update" : "file-transfer", success, message);
+        processPendingApkInstallResult();
+    }
+
+    private String buildPackageInstallerFailureMessage(int status, String systemMessage) {
+        String reason;
+        switch (status) {
+            case PackageInstaller.STATUS_FAILURE_BLOCKED:
+                reason = "安装被系统策略或未知来源权限阻止";
+                break;
+            case PackageInstaller.STATUS_FAILURE_ABORTED:
+                reason = "安装已取消";
+                break;
+            case PackageInstaller.STATUS_FAILURE_INVALID:
+                reason = "APK 无效、损坏或签名不正确";
+                break;
+            case PackageInstaller.STATUS_FAILURE_CONFLICT:
+                reason = "应用冲突或签名与已安装版本不一致";
+                break;
+            case PackageInstaller.STATUS_FAILURE_STORAGE:
+                reason = "存储空间不足";
+                break;
+            case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE:
+                reason = "应用与当前设备或 Android 版本不兼容";
+                break;
+            case PackageInstaller.STATUS_FAILURE_TIMEOUT:
+                reason = "系统安装超时";
+                break;
+            default:
+                reason = "系统安装失败，状态码=" + status;
+                break;
+        }
+        if (!TextUtils.isEmpty(systemMessage)) reason += "；系统原因：" + systemMessage.trim();
+        return reason;
     }
 
     boolean isLivePreviewEnabled() {
@@ -616,6 +1158,8 @@ public class MainActivity extends Activity {
         // Also refresh the persistent Dock-only cache after shortcut assignments/changes.
         appManager.persistDockCacheInBackground();
         updateServicePill();
+        if (activityResumed) {
+        }
     }
 
     void showSettings(String selected) {
@@ -699,7 +1243,8 @@ public class MainActivity extends Activity {
     private long getInstalledVersionCode() {
         try {
             android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
-            return info.getLongVersionCode();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) return info.getLongVersionCode();
+            return (long) info.versionCode;
         } catch (Exception e) {
             return 0L;
         }
@@ -752,102 +1297,87 @@ public class MainActivity extends Activity {
 
     private void downloadAndInstallUpdate(AppUpdateManager.ReleaseInfo release) {
         if (appUpdateManager == null || release == null) return;
+        prefs.edit().putBoolean("apk_pending_install_is_update", true)
+                .putLong("apk_pending_previous_version_code", getInstalledVersionCode()).commit();
+        executeApkInstallEntry("update_download", () -> startUpdateDownload(release));
+    }
+
+    private void startUpdateDownload(AppUpdateManager.ReleaseInfo release) {
+        recordInstallerStage("update_download_in_progress");
+        if (appUpdateManager == null || release == null) {
+            finishApkInstallAttempt("update-download-unavailable");
+            return;
+        }
         updateDownloadDialog = new ProgressDialog(this);
         updateDownloadDialog.setTitle(R.string.update_download_title);
-        updateDownloadDialog.setMessage(getString(R.string.update_download_message,
-                release.version, release.abi));
+        updateDownloadDialog.setMessage(getString(R.string.update_download_message, release.version, release.abi));
         updateDownloadDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
         updateDownloadDialog.setMax(100);
         updateDownloadDialog.setProgress(0);
         updateDownloadDialog.setIndeterminate(true);
         updateDownloadDialog.setCancelable(false);
         updateDownloadDialog.show();
-
-        appUpdateManager.downloadRelease(this, release, getInstalledVersionCode(),
-                new AppUpdateManager.DownloadCallback() {
-                    @Override
-                    public void onProgress(int percent) {
-                        if (updateDownloadDialog != null && updateDownloadDialog.isShowing()) {
-                            updateDownloadDialog.setIndeterminate(false);
-                            updateDownloadDialog.setProgress(percent);
+        try {
+            appUpdateManager.downloadRelease(this, release, getInstalledVersionCode(),
+                    new AppUpdateManager.DownloadCallback() {
+                        @Override public void onProgress(int percent) {
+                            runOnUiThread(() -> {
+                                if (updateDownloadDialog != null && updateDownloadDialog.isShowing()) {
+                                    updateDownloadDialog.setIndeterminate(false);
+                                    updateDownloadDialog.setProgress(percent);
+                                }
+                            });
                         }
-                    }
-
-                    @Override
-                    public void onDownloaded(Uri apkUri) {
-                        if (isFinishing() || isDestroyed()) return;
-                        if (updateDownloadDialog != null && updateDownloadDialog.isShowing()) {
-                            updateDownloadDialog.dismiss();
+                        @Override public void onDownloaded(Uri apkUri) {
+                            runOnUiThread(() -> {
+                                if (isFinishing() || isDestroyed()) {
+                                    finishApkInstallAttempt("update-download-finished-after-activity-destroyed");
+                                    return;
+                                }
+                                if (updateDownloadDialog != null && updateDownloadDialog.isShowing()) updateDownloadDialog.dismiss();
+                                updateDownloadDialog = null;
+                                setAppUpdateStatus(getString(R.string.update_status_downloaded, release.version));
+                                toast(getString(R.string.update_download_complete));
+                                installDownloadedUpdate(apkUri);
+                            });
                         }
-                        updateDownloadDialog = null;
-                        setAppUpdateStatus(getString(R.string.update_status_downloaded, release.version));
-                        toast(getString(R.string.update_download_complete));
-                        installDownloadedUpdate(apkUri);
-                    }
-
-                    @Override
-                    public void onError(String message) {
-                        if (isFinishing() || isDestroyed()) return;
-                        if (updateDownloadDialog != null && updateDownloadDialog.isShowing()) {
-                            updateDownloadDialog.dismiss();
+                        @Override public void onError(String message) {
+                            runOnUiThread(() -> {
+                                if (updateDownloadDialog != null && updateDownloadDialog.isShowing()) updateDownloadDialog.dismiss();
+                                updateDownloadDialog = null;
+                                setAppUpdateStatus(getString(R.string.update_status_download_failed));
+                                new AlertDialog.Builder(MainActivity.this)
+                                        .setTitle(R.string.update_download_failed_title)
+                                        .setMessage(getString(R.string.update_download_failed_message, message))
+                                        .setPositiveButton(android.R.string.ok, null).show();
+                                finishApkInstallAttempt("update-download-failed: " + message);
+                            });
                         }
-                        updateDownloadDialog = null;
-                        setAppUpdateStatus(getString(R.string.update_status_download_failed));
-                        new AlertDialog.Builder(MainActivity.this)
-                                .setTitle(R.string.update_download_failed_title)
-                                .setMessage(getString(R.string.update_download_failed_message, message))
-                                .setPositiveButton(android.R.string.ok, null)
-                                .show();
-                    }
-                });
+                    });
+        } catch (Exception error) {
+            if (updateDownloadDialog != null && updateDownloadDialog.isShowing()) updateDownloadDialog.dismiss();
+            updateDownloadDialog = null;
+            String reason = error.getMessage() == null ? error.toString() : error.getMessage();
+            AppLog.e(error, "Unable to start APK update download");
+            new AlertDialog.Builder(this).setTitle(R.string.update_download_failed_title)
+                    .setMessage("无法启动更新下载：" + reason)
+                    .setPositiveButton(android.R.string.ok, null).show();
+            finishApkInstallAttempt("update-download-start-failed");
+        }
     }
 
     private void installDownloadedUpdate(Uri apkUri) {
         if (apkUri == null) {
             toast(getString(R.string.update_install_file_missing));
+            finishApkInstallAttempt("update-install-apk-uri-missing");
             return;
         }
-        try {
-            // The verified APK is stored in the shared public Download directory.
-            // Grant the installer read access to its MediaStore/FileProvider URI.
-            if (RootShell.isRootAvailable()) {
-                File publicDownloadApk = resolvePublicDownloadFile(apkUri);
-                if (publicDownloadApk != null) {
-                    installApkViaRoot(apkUri, publicDownloadApk);
-                } else {
-                    // Never copy the downloaded update into app cache just for root install.
-                    // PackageInstaller can consume the public MediaStore URI directly.
-                    installApkViaBuiltIn(apkUri);
-                }
-                return;
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    && !getPackageManager().canRequestPackageInstalls()) {
-                pendingDownloadedUpdate = apkUri;
-                Intent settingsIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + getPackageName()));
-                startActivityForResult(settingsIntent, REQ_UPDATE_INSTALL_PERMISSION);
-                toast(getString(R.string.update_install_permission));
-                return;
-            }
-            launchDownloadedUpdateInstaller(apkUri);
-        } catch (Exception e) {
-            toast(getString(R.string.update_install_start_failed, e.getMessage() == null ? "" : e.getMessage()));
-        }
+        Runnable start = () -> dispatchUpdateApkInstall(apkUri);
+        executeApkInstallEntry("update_install", start);
     }
 
     private void launchDownloadedUpdateInstaller(Uri apkUri) {
-        try {
-            Intent intent = new Intent(Intent.ACTION_VIEW);
-            intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(intent);
-            setAppUpdateStatus(getString(R.string.update_status_installing));
-        } catch (ActivityNotFoundException e) {
-            toast(getString(R.string.update_installer_unavailable));
-        } catch (Exception e) {
-            toast(getString(R.string.update_installer_failed));
-        }
+        installDownloadedUpdate(apkUri);
     }
 
     void showGradientPicker() {
@@ -1359,8 +1889,78 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean hasAllFilesAccess() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true;
+        try {
+            return Environment.isExternalStorageManager();
+        } catch (Throwable error) {
+            AppLog.w(error, "Unable to query MANAGE_EXTERNAL_STORAGE state");
+            return false;
+        }
+    }
+
+    private void openAllFilesAccessSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || hasAllFilesAccess()) return;
+        waitingForAllFilesAccess = true;
+        Intent appSpecific = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:" + getPackageName()));
+        try {
+            startActivityForResult(appSpecific, REQ_MANAGE_ALL_FILES_ACCESS);
+            AppLog.i("Opened app-specific all-files access settings");
+            return;
+        } catch (Exception firstError) {
+            AppLog.w(firstError, "App-specific all-files access settings unavailable; trying global settings");
+        }
+
+        try {
+            startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                    REQ_MANAGE_ALL_FILES_ACCESS);
+            AppLog.i("Opened global all-files access settings");
+            return;
+        } catch (Exception secondError) {
+            AppLog.w(secondError, "Global all-files access settings unavailable; trying app details");
+        }
+
+        try {
+            Intent appDetails = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivityForResult(appDetails, REQ_MANAGE_ALL_FILES_ACCESS);
+            AppLog.w("Opened app details as all-files access settings fallback");
+        } catch (Exception finalError) {
+            waitingForAllFilesAccess = false;
+            AppLog.e(finalError, "No settings screen available for all-files access");
+            showAllFilesAccessRequiredDialog();
+        }
+    }
+
+    private void showAllFilesAccessRequiredDialog() {
+        if (isFinishing() || isDestroyed() || allFilesAccessPromptShown || hasAllFilesAccess()) return;
+        allFilesAccessPromptShown = true;
+        new AlertDialog.Builder(this)
+                .setTitle("需要所有文件访问权限")
+                .setMessage("柠檬桌面需要访问 Download 目录中的文件，才能正常使用文件快传和文件管理功能。请在系统设置中允许“所有文件访问权限”，授权后返回应用。")
+                .setCancelable(false)
+                .setPositiveButton("前往授权", (dialog, which) -> {
+                    allFilesAccessPromptShown = false;
+                    openAllFilesAccessSettings();
+                })
+                .setNegativeButton("退出应用", (dialog, which) -> finish())
+                .show();
+    }
+
     private void requestNecessaryPermissions() {
         AppLog.i("Checking runtime and special permissions for launcher startup");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            AppLog.i("SPECIAL_PERMISSION stage=MainActivity.startup name=MANAGE_EXTERNAL_STORAGE state=%s",
+                    hasAllFilesAccess() ? "GRANTED" : "DENIED");
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !hasAllFilesAccess()) {
+            AppLog.w("MANAGE_EXTERNAL_STORAGE not granted; opening app-specific all-files access settings");
+            if (!waitingForAllFilesAccess && !allFilesAccessPromptShown) {
+                openAllFilesAccessSettings();
+            }
+            return;
+        }
         // Serialize permission prompts. On Android 9 the old storage dialog used to be
         // opened here, while ensureCastReceiverStartup() opened a second location dialog
         // 350 ms later. Android can drop the second request; then the receiver service is
@@ -1413,6 +2013,11 @@ public class MainActivity extends Activity {
 
     void showFileTransferDialog() {
         customWallpaperChangedViaTransfer = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !hasAllFilesAccess()) {
+            toast("请先授予所有文件访问权限，再使用文件快传");
+            if (!waitingForAllFilesAccess && !allFilesAccessPromptShown) openAllFilesAccessSettings();
+            return;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
                     != PackageManager.PERMISSION_GRANTED) {
@@ -1443,12 +2048,16 @@ public class MainActivity extends Activity {
                 - listHeaderHeightPx
                 - dp(24));
 
-        final int infoHeightPx = clampPx(Math.round(safeH * 0.29f), dp(150), dp(225));
-        final int qrSizePx = clampPx(
-                Math.min(Math.round(safeW * 0.235f), Math.round(infoHeightPx * 0.78f)),
-                dp(108),
-                dp(190));
         final boolean compact = safeW < dp(720) || safeH < dp(520);
+        final int infoPad = compact ? dp(10) : dp(14);
+        // Give the information panel more vertical room so the transfer QR can be
+        // rendered at a genuinely larger size on both compact and large TV screens.
+        final int infoHeightPx = clampPx(Math.round(safeH * 0.38f), dp(150), dp(255));
+        final int actualInfoHeightPx = Math.min(infoHeightPx, availableForInfo);
+        final int qrMaxByHeightPx = Math.max(dp(120),
+                Math.round((actualInfoHeightPx - infoPad * 2) * 0.95f));
+        final int qrSizePx = Math.max(dp(120), Math.min(dp(220),
+                Math.min(Math.round(safeW * 0.31f), qrMaxByHeightPx)));
         final int titleSizeSp = compact ? 20 : 24;
         final int addressSizeSp = compact ? 22 : 28;
         final int hintSizeSp = compact ? 12 : 14;
@@ -1500,7 +2109,6 @@ public class MainActivity extends Activity {
         LinearLayout infoPanel = new LinearLayout(this);
         infoPanel.setOrientation(LinearLayout.HORIZONTAL);
         infoPanel.setGravity(Gravity.CENTER_VERTICAL);
-        int infoPad = compact ? dp(10) : dp(14);
         infoPanel.setPadding(infoPad, infoPad, infoPad, infoPad);
         infoPanel.setBackgroundColor(Color.argb(65, 255, 255, 255));
         LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
@@ -1615,6 +2223,9 @@ public class MainActivity extends Activity {
             window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
         }
         dialog.setOnShowListener(d -> {
+            // The desktop remains visible behind this full-screen dialog. Mark the
+            // transfer screen explicitly so the desktop-page check cannot clean RAM.
+            fileTransferDialogShowing = true;
             Window w = dialog.getWindow();
             if (w != null) {
                 w.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
@@ -1628,6 +2239,7 @@ public class MainActivity extends Activity {
             enterImmersiveMode();
         });
         dialog.setOnDismissListener(d -> {
+            fileTransferDialogShowing = false;
             stopFileTransferServer();
             enterImmersiveMode();
             if (customWallpaperChangedViaTransfer) {
@@ -2025,7 +2637,7 @@ public class MainActivity extends Activity {
         return host.matches("\\d{1,3}(\\.\\d{1,3}){3}");
     }
 
-    private Bitmap generateQRCode(String content) {
+    Bitmap generateQRCode(String content) {
         try {
             QRCodeWriter writer = new QRCodeWriter();
             BitMatrix matrix = writer.encode(content, BarcodeFormat.QR_CODE, 480, 480);
@@ -2402,189 +3014,1108 @@ public class MainActivity extends Activity {
         return "*/*";
     }
 
-    // ==================== 三套安装逻辑 ====================
+    // ==================== APK 安装：Root 暂存静默安装 / 系统安装器 ====================
 
     private void installApk(TransferItem item) {
         try {
+            if (item == null || !item.isApk()) {
+                throw new IOException("选择的文件不是 APK");
+            }
             Uri apkUri = item.uri;
-            if (apkUri == null && item.file != null) {
-                apkUri = FileProvider.getUriForFile(this,
-                        getPackageName() + ".fileprovider", item.file);
+            File fallbackFile = item.file;
+            if ((fallbackFile == null || !fallbackFile.isFile()) && apkUri == null) {
+                throw new IOException("APK 文件不存在或已被删除");
             }
-            if (apkUri == null) throw new IOException("missing apk uri");
-
-            // 第一优先：Root 静默安装
-            if (RootShell.isRootAvailable()) {
-                installApkViaRoot(apkUri, item.file);
-                return;
-            }
-
-            // 无 Root：先尝试系统安装程序
-            startSystemInstall(apkUri);
-        } catch (Exception e) {
-            AppLog.e(e, "MainActivity caught exception");
-            toast("无法打开安装程序");
-        }
-    }
-
-    private void startSystemInstall(Uri apkUri) {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    && !getPackageManager().canRequestPackageInstalls()) {
-                Intent settingsIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + getPackageName()));
-                startActivity(settingsIntent);
-                toast("请允许本应用安装未知应用，然后返回再次点击 APK");
-                return;
-            }
-            Intent intent = new Intent(Intent.ACTION_VIEW);
-            intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(intent);
-            // 轮询检测安装结果，超时未成功则回退内置安装
-            scheduleInstallFallbackCheck(apkUri);
-        } catch (ActivityNotFoundException e) {
-            toast("系统没有可用的安装程序，尝试内置安装");
-            installApkViaBuiltIn(apkUri);
-        } catch (Exception e) {
-            toast("系统安装失败，尝试内置安装");
-            installApkViaBuiltIn(apkUri);
-        }
-    }
-
-    private void scheduleInstallFallbackCheck(Uri apkUri) {
-        final long[] delays = new long[]{3000L, 6000L, 12000L};
-        final boolean[] fallbackTriggered = new boolean[]{false};
-        for (int i = 0; i < delays.length; i++) {
-            final long delay = delays[i];
-            final int index = i;
-            getWindow().getDecorView().postDelayed(() -> {
-                if (fallbackTriggered[0]) return;
-                String pkg = getApkPackageName(apkUri);
-                if (pkg != null && isPackageInstalled(pkg)) {
-                    toast("安装成功");
-                    fallbackTriggered[0] = true;
-                } else if (index == delays.length - 1) {
-                    toast("系统安装未完成，自动切换内置安装");
-                    installApkViaBuiltIn(apkUri);
-                    fallbackTriggered[0] = true;
+            // The file-transfer installer copies its source into app-private cache
+            // before granting it to the system. Do not require the original transfer
+            // file to be accepted by FileProvider; some fallback directories are not
+            // exposed by the original provider paths.
+            if (apkUri == null && fallbackFile != null && fallbackFile.isFile()) {
+                try {
+                    apkUri = FileProvider.getUriForFile(this,
+                            getPackageName() + ".fileprovider", fallbackFile);
+                } catch (Exception providerError) {
+                    AppLog.w(providerError,
+                            "Original transfer file is outside FileProvider paths; using direct private-file fallback");
                 }
-            }, delay);
+            }
+            final Uri installUri = apkUri;
+            final File originalFile = fallbackFile;
+            // Start an independent file-transfer attempt. Discard only its old callback
+            // metadata; never inspect, wait for, or block on a previous installer/session.
+            // The updater uses a different apk_* preference namespace.
+            prefs.edit().putBoolean("file_transfer_apk_result_written", false)
+                    .putLong("file_transfer_apk_started_at", System.currentTimeMillis())
+                    .remove("file_transfer_apk_install_result_pending")
+                    .remove("file_transfer_apk_install_result_message")
+                    .remove("file_transfer_apk_pending_install_uri")
+                    .remove("file_transfer_apk_target_package")
+                    .remove("file_transfer_apk_target_version_code")
+                    .remove("file_transfer_apk_target_previous_version_code")
+                    .remove("file_transfer_apk_previous_version_code")
+                    .remove("file_transfer_apk_expected_package_change_observed")
+                    .remove("file_transfer_apk_installer_stage")
+                    .remove("file_transfer_apk_system_installer_action")
+                    .remove("file_transfer_apk_system_installer_component")
+                    .remove("file_transfer_apk_system_installer_launched_at")
+                    .remove("file_transfer_apk_installer_cache_path")
+                    .remove("file_transfer_apk_install_package_session_id")
+                    .remove("file_transfer_apk_pending_user_action_launched_session_id")
+                    .remove("file_transfer_apk_system_installer_last_launch_at")
+                    .apply();
+            executeApkInstallEntry("file_transfer",
+                    () -> dispatchFileTransferApkInstall(installUri, originalFile));
+        } catch (Exception error) {
+            AppLog.e(error, "Unable to start APK installation from file transfer");
+            toast("无法启动安装流程：" + (error.getMessage() == null ? "未知错误" : error.getMessage()));
+            finishApkInstallAttempt("file-transfer-start-exception");
         }
     }
 
-    private File resolvePublicDownloadFile(Uri apkUri) {
-        if (apkUri == null) return null;
-        if ("file".equals(apkUri.getScheme())) {
-            File file = new File(apkUri.getPath());
-            return file.isFile() ? file : null;
+    private Uri readPendingInstallerUri() {
+        String value = prefs == null ? null : prefs.getString("apk_pending_install_uri", null);
+        try { return TextUtils.isEmpty(value) ? null : Uri.parse(value); }
+        catch (Exception ignored) { return null; }
+    }
+
+    /** Application self-update: preserve the update path that is already verified working. */
+    private void dispatchUpdateApkInstall(Uri apkUri) {
+        if (apkUri == null) {
+            toast(getString(R.string.update_install_file_missing));
+            finishApkInstallAttempt("update-install-uri-missing");
+            return;
         }
-        try (android.database.Cursor cursor = getContentResolver().query(
-                apkUri, new String[]{MediaStore.MediaColumns.DATA}, null, null, null)) {
-            if (cursor != null && cursor.moveToFirst()) {
-                int index = cursor.getColumnIndex(MediaStore.MediaColumns.DATA);
-                if (index >= 0 && !cursor.isNull(index)) {
-                    String path = cursor.getString(index);
-                    if (path != null && !path.trim().isEmpty()) {
-                        File file = new File(path);
-                        if (file.isFile()) return file;
+        new Thread(() -> {
+            boolean hasRoot = false;
+            try { hasRoot = RootShell.isRootAvailable(); }
+            catch (Throwable error) {
+                AppLog.w(error, "Root check failed for self-update; use existing update installer");
+            }
+            final boolean rootAvailable = hasRoot;
+            AppLog.i("Self-update dispatch root=%s sdk=%d", rootAvailable, Build.VERSION.SDK_INT);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (rootAvailable) installApkViaRoot(apkUri, null, true);
+                else launchUpdateSystemPackageInstaller(apkUri, null);
+            });
+        }, "LemonLnch-CheckRootForUpdate").start();
+    }
+
+    /** File transfer has its own target-package state and never enters the self-update path. */
+    private void dispatchFileTransferApkInstall(Uri sourceUri, File sourceFile) {
+        if (sourceUri == null && (sourceFile == null || !sourceFile.isFile())) {
+            finishSystemInstallerFailure(false, "文件快传 APK 来源不可用或文件已被删除");
+            return;
+        }
+        new Thread(() -> {
+            boolean hasRoot = false;
+            try { hasRoot = RootShell.isRootAvailable(); }
+            catch (Throwable error) {
+                AppLog.w(error, "Root check failed for file transfer; use system APK installer");
+            }
+            final boolean rootAvailable = hasRoot;
+            AppLog.i("File-transfer dispatch root=%s sdk=%d uri=%s file=%s",
+                    rootAvailable, Build.VERSION.SDK_INT,
+                    sourceUri == null ? "" : sourceUri.toString(),
+                    sourceFile == null ? "" : sourceFile.getAbsolutePath());
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (rootAvailable) installApkViaRoot(sourceUri, sourceFile, false);
+                else launchFileTransferSystemPackageInstaller(sourceUri, sourceFile);
+            });
+        }, "LemonLnch-CheckRootForFileTransfer").start();
+    }
+
+    /**
+     * Launch the existing self-update path. File-transfer APKs use a separate
+     * direct system-installer Activity and never enter this PackageInstaller session flow.
+     */
+    private void launchUpdateSystemPackageInstaller(Uri apkUri, File fallbackFile) {
+        launchUpdateSystemPackageInstallerInternal(apkUri, fallbackFile);
+    }
+
+    /**
+     * Update-only installer entry. File-transfer APKs are intentionally handled elsewhere.
+     *
+     * Keep the known-working self-update staging and PackageInstaller behavior unchanged.
+     */
+    private void launchUpdateSystemPackageInstallerInternal(Uri apkUri, File fallbackFile) {
+        if (prefs != null) {
+            prefs.edit().putBoolean("apk_pending_install_is_update", true)
+                    .putLong("apk_pending_previous_version_code", getInstalledVersionCode())
+                    .commit();
+        }
+        if (apkUri == null && (fallbackFile == null || !fallbackFile.isFile())) {
+            finishSystemInstallerFailure(true, "更新 APK 文件 URI 和原始文件均不可用");
+            return;
+        }
+
+        recordInstallerStage("update_staging_private_apk");
+        AppLog.i("Self-update staging started sdk=%d uri=%s fallbackFile=%s",
+                Build.VERSION.SDK_INT, apkUri == null ? "" : apkUri.toString(),
+                fallbackFile == null ? "" : fallbackFile.getAbsolutePath());
+        new Thread(() -> {
+            File stagedApk = null;
+            try {
+                File cacheRoot = getCacheDir().getCanonicalFile();
+                File installerDir = new File(cacheRoot, "installer-staging");
+                if (!installerDir.exists() && !installerDir.mkdirs()) {
+                    throw new IOException("无法创建更新安装缓存目录");
+                }
+                String uniqueName = "update_" + android.os.Process.myPid() + "_"
+                        + System.currentTimeMillis() + "_"
+                        + java.util.UUID.randomUUID().toString().replace("-", "") + ".apk";
+                stagedApk = new File(installerDir, uniqueName);
+                long copied = copyApkToPrivateCache(apkUri, fallbackFile, stagedApk);
+                if (copied <= 0L || !stagedApk.isFile() || stagedApk.length() <= 0L) {
+                    throw new IOException("无法读取更新 APK 或安装包为空");
+                }
+                android.content.pm.PackageInfo archive = getPackageManager()
+                        .getPackageArchiveInfo(stagedApk.getAbsolutePath(), 0);
+                if (archive == null || !getPackageName().equals(archive.packageName)) {
+                    throw new IOException("更新 APK 包名与当前应用不一致");
+                }
+                long archiveVersion = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                        ? archive.getLongVersionCode() : (long) archive.versionCode;
+                Uri providerUri = FileProvider.getUriForFile(this,
+                        getPackageName() + ".fileprovider", stagedApk);
+                final File retainedApk = stagedApk;
+                final Uri safeUri = providerUri;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        if (retainedApk.exists()) retainedApk.delete();
+                        finishApkInstallAttempt("update-staging-activity-unavailable");
+                        return;
+                    }
+                    prefs.edit()
+                            .putString("apk_pending_install_uri", safeUri.toString())
+                            .putBoolean("apk_pending_install_is_update", true)
+                            .putString("apk_pending_target_package", getPackageName())
+                            .putLong("apk_pending_target_version_code", archiveVersion)
+                            .putLong("apk_pending_target_previous_version_code", getInstalledVersionCode())
+                            .putString("apk_pending_installer_cache_path", retainedApk.getAbsolutePath())
+                            .putBoolean("apk_expected_package_change_observed", false)
+                            .putBoolean("apk_legacy_session_fallback_attempted", false)
+                            .commit();
+                    continueUpdateInstallerWithStagedApk(safeUri, retainedApk);
+                });
+            } catch (Exception error) {
+                AppLog.e(error, "Unable to stage self-update APK");
+                if (stagedApk != null && stagedApk.exists()) stagedApk.delete();
+                String reason = "准备更新安装包失败：" + safeInstallError(error);
+                runOnUiThread(() -> finishSystemInstallerFailure(true, reason));
+            }
+        }, "LemonLnch-StageUpdateInstallerApk").start();
+    }
+
+    /**
+     * File-transfer only: copy the received APK into app-private cache and validate it.
+     * It owns its own PackageInstaller session, callback identity, result keys and target
+     * package. It does not call or share the self-update installation method.
+     */
+    private void launchFileTransferSystemPackageInstaller(Uri sourceUri, File sourceFile) {
+        if (sourceUri == null && (sourceFile == null || !sourceFile.isFile())) {
+            finishSystemInstallerFailure(false, "文件快传 APK 来源不可用或文件已被删除");
+            return;
+        }
+        recordFileTransferInstallerStage("copying_apk");
+        AppLog.i("File-transfer staging started sdk=%d uri=%s file=%s",
+                Build.VERSION.SDK_INT, sourceUri == null ? "" : sourceUri.toString(),
+                sourceFile == null ? "" : sourceFile.getAbsolutePath());
+        new Thread(() -> {
+            File staged = null;
+            try {
+                File cacheRoot = getCacheDir().getCanonicalFile();
+                File stagingDir = new File(cacheRoot, "file-transfer-installer");
+                if (!stagingDir.exists() && !stagingDir.mkdirs()) {
+                    throw new IOException("无法创建文件快传安装缓存目录");
+                }
+                String fileName = "transfer_" + System.currentTimeMillis() + "_"
+                        + java.util.UUID.randomUUID().toString().replace("-", "") + ".apk";
+                staged = new File(stagingDir, fileName);
+                long copied = copyApkToPrivateCache(sourceUri, sourceFile, staged);
+                if (copied <= 0L || !staged.isFile() || staged.length() <= 0L) {
+                    throw new IOException("接收的 APK 文件为空或无法读取");
+                }
+                android.content.pm.PackageInfo archive = getPackageManager()
+                        .getPackageArchiveInfo(staged.getAbsolutePath(), 0);
+                if (archive == null || TextUtils.isEmpty(archive.packageName)) {
+                    throw new IOException("文件快传 APK 无效，无法解析应用包名");
+                }
+                long version = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                        ? archive.getLongVersionCode() : (long) archive.versionCode;
+                long previousVersion = getInstalledPackageVersionCode(archive.packageName);
+                Uri stagedUri = FileProvider.getUriForFile(this,
+                        getPackageName() + ".fileprovider", staged);
+                final File finalStaged = staged;
+                final Uri finalUri = stagedUri;
+                final String targetPackage = archive.packageName;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        if (finalStaged.exists()) finalStaged.delete();
+                        finishApkInstallAttempt("file-transfer-activity-unavailable");
+                        return;
+                    }
+                    prefs.edit()
+                            .putString("file_transfer_apk_pending_install_uri", finalUri.toString())
+                            .putString("file_transfer_apk_target_package", targetPackage)
+                            .putLong("file_transfer_apk_target_version_code", version)
+                            .putLong("file_transfer_apk_target_previous_version_code", previousVersion)
+                            .putLong("file_transfer_apk_previous_version_code", previousVersion)
+                            .putString("file_transfer_apk_installer_cache_path", finalStaged.getAbsolutePath())
+                            .putBoolean("file_transfer_apk_expected_package_change_observed", false)
+                            .putBoolean("file_transfer_apk_result_written", false)
+                            .remove("file_transfer_apk_install_result_pending")
+                            .remove("file_transfer_apk_install_result_message")
+                            .commit();
+                    continueFileTransferInstallerWithStagedApk(finalUri, finalStaged);
+                });
+            } catch (Exception error) {
+                AppLog.e(error, "File-transfer APK staging failed");
+                if (staged != null && staged.exists()) staged.delete();
+                String reason = error.getMessage() == null
+                        ? error.getClass().getSimpleName() : error.getMessage();
+                runOnUiThread(() -> finishSystemInstallerFailure(false,
+                        "文件快传 APK 暂存失败：" + reason));
+            }
+        }, "LemonLnch-FileTransferInstallerStage").start();
+    }
+
+    private void continueFileTransferInstallerWithStagedApk(Uri stagedUri, File stagedApk) {
+        if (stagedUri == null || stagedApk == null || !stagedApk.isFile()) {
+            finishSystemInstallerFailure(false, "文件快传 APK 暂存文件不存在");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            boolean allowed;
+            try {
+                allowed = getPackageManager().canRequestPackageInstalls();
+            } catch (Throwable error) {
+                AppLog.w(error, "File-transfer cannot query REQUEST_INSTALL_PACKAGES");
+                allowed = false;
+            }
+            AppLog.i("File-transfer unknown-source permission sdk=%d allowed=%s",
+                    Build.VERSION.SDK_INT, allowed);
+            if (!allowed) {
+                prefs.edit()
+                        .putString("file_transfer_apk_pending_install_uri", stagedUri.toString())
+                        .putString("file_transfer_apk_installer_cache_path", stagedApk.getAbsolutePath())
+                        .putString("file_transfer_apk_installer_stage", "waiting_install_permission")
+                        .putLong("file_transfer_apk_started_at", System.currentTimeMillis())
+                        .commit();
+                Intent permission = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                try {
+                    startActivityForResult(permission, REQ_TRANSFER_INSTALL_PERMISSION);
+                    toast("请允许柠檬桌面安装未知应用，返回后将继续文件快传安装");
+                } catch (Exception error) {
+                    AppLog.w(error, "Cannot open file-transfer unknown-source settings; trying App info");
+                    try {
+                        Intent appInfo = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivityForResult(appInfo, REQ_TRANSFER_INSTALL_PERMISSION);
+                        toast("请在应用信息中允许安装未知应用，然后返回继续安装");
+                    } catch (Exception fallbackError) {
+                        finishSystemInstallerFailure(false,
+                                "无法打开安装权限设置：" + safeInstallError(fallbackError));
                     }
                 }
-            }
-        } catch (Exception ignored) {
-            // Fall back to PackageInstaller with the original public content URI.
-        }
-        return null;
-    }
-
-    private void installApkViaRoot(Uri apkUri, File file) {
-        toast("Root 安装中…");
-        new Thread(() -> {
-            String path = file != null ? file.getAbsolutePath() : null;
-            if (path == null && apkUri != null && "file".equals(apkUri.getScheme())) {
-                path = apkUri.getPath();
-            }
-            if (path == null) {
-                runOnUiThread(() -> {
-                    toast("无法直接访问公共 Download 中的 APK，改用系统安装器");
-                    installApkViaBuiltIn(apkUri);
-                });
                 return;
             }
-            String quotedPath = "'" + path + "'";
-            RootShell.Result result = RootShell.exec("pm install -r " + quotedPath);
-            boolean success = result.ok();
-            final String msg = result.error.isEmpty() ? result.output : result.error;
-            runOnUiThread(() -> {
-                if (success) toast("Root 安装成功");
-                else toast("Root 安装失败：" + msg.trim());
-            });
-        }).start();
+        }
+        continueFileTransferInstallerWithGrantedPermission(stagedUri, stagedApk);
     }
 
-    private void installApkViaBuiltIn(Uri apkUri) {
-        try {
-            android.content.pm.PackageInstaller installer = getPackageManager().getPackageInstaller();
-            android.content.pm.PackageInstaller.SessionParams params = new android.content.pm.PackageInstaller.SessionParams(
-                    android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-            int sessionId = installer.createSession(params);
-            android.content.pm.PackageInstaller.Session session = installer.openSession(sessionId);
-            try (OutputStream out = session.openWrite("APK", 0, -1);
-                 InputStream in = getContentResolver().openInputStream(apkUri)) {
-                byte[] buf = new byte[65536];
-                int len;
-                while ((len = in.read(buf)) != -1) out.write(buf, 0, len);
-                session.fsync(out);
+    private void continueFileTransferInstallerWithGrantedPermission(Uri stagedUri, File stagedApk) {
+        if (stagedUri == null || stagedApk == null || !stagedApk.isFile()) {
+            finishSystemInstallerFailure(false, "返回权限设置后，文件快传 APK 暂存文件不存在");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            boolean allowed = false;
+            try { allowed = getPackageManager().canRequestPackageInstalls(); }
+            catch (Throwable error) { AppLog.w(error, "Cannot recheck file-transfer install permission"); }
+            if (!allowed) {
+                finishSystemInstallerFailure(false, "未授予安装未知来源应用权限，无法安装文件快传 APK");
+                return;
             }
-            Intent callback = new Intent("com.lemonlnch.ACTION_INSTALL_RESULT");
-            callback.setPackage(getPackageName());
-            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                flags |= PendingIntent.FLAG_MUTABLE;
-            }
-            PendingIntent pending = PendingIntent.getBroadcast(this, sessionId,
-                    callback, flags);
-            session.commit(pending.getIntentSender());
-            session.close();
-            toast("内置安装已提交，等待系统处理");
-        } catch (Exception e) {
-            toast("内置安装失败：" + e.getMessage());
+        }
+
+        // Both entry points use the same installer engine. The only policy difference is
+        // whether this is a qualifying self-update (which Android may allow without an
+        // additional confirmation) or a third-party APK selected through File Transfer.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            recordFileTransferInstallerStage("package_installer_session_starting");
+            new Thread(() -> installFileTransferUsingPackageInstallerSession(stagedUri, stagedApk),
+                    "LemonLnch-PackageInstaller-FileTransfer").start();
+        } else {
+            launchLegacySystemInstaller(stagedUri, false, null);
         }
     }
 
-    private String getApkPackageName(Uri apkUri) {
-        try {
-            String path = null;
-            if ("file".equals(apkUri.getScheme())) {
-                path = apkUri.getPath();
-            } else {
-                // content URI：复制到临时文件再获取
-                File temp = File.createTempFile("apk_info_", ".apk", getCacheDir());
-                try (InputStream in = getContentResolver().openInputStream(apkUri);
-                     OutputStream out = new FileOutputStream(temp)) {
-                    byte[] buf = new byte[8192];
-                    int len;
-                    while ((len = in.read(buf)) != -1) out.write(buf, 0, len);
-                }
-                path = temp.getAbsolutePath();
+    /**
+     * File Transfer delegates to the exact same PackageInstaller engine as self-update.
+     * Its target package and result keys remain separate, but session creation, APK
+     * streaming, fsync, PendingIntent delivery and confirmation UI are shared.
+     */
+    private void installFileTransferUsingPackageInstallerSession(Uri stagedUri, File stagedApk) {
+        if (stagedApk == null || !stagedApk.isFile() || stagedApk.length() <= 0L) {
+            runOnUiThread(() -> finishSystemInstallerFailure(false,
+                    "文件快传 APK 暂存文件不存在或为空"));
+            return;
+        }
+        installApkUsingPackageInstallerSession(stagedUri, null, false, true);
+    }
+
+    /**
+     * Continue the self-update after the APK has been staged privately.
+     * Both APK sources subsequently enter the shared PackageInstaller engine.
+     */
+    private void continueUpdateInstallerWithStagedApk(Uri stagedUri, File stagedApk) {
+        if (stagedUri == null || stagedApk == null || !stagedApk.isFile()) {
+            finishSystemInstallerFailure(true, "更新 APK 私有缓存文件不存在");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            boolean allowed;
+            try { allowed = getPackageManager().canRequestPackageInstalls(); }
+            catch (Throwable error) {
+                AppLog.w(error, "Cannot query unknown-source permission for self-update");
+                allowed = false;
             }
-            if (path == null) return null;
-            PackageManager pm = getPackageManager();
-            android.content.pm.PackageInfo info = pm.getPackageArchiveInfo(path, 0);
-            return info != null ? info.packageName : null;
-        } catch (Exception e) {
+            AppLog.i("Self-update install permission sdk=%d allowed=%s", Build.VERSION.SDK_INT, allowed);
+            if (!allowed) {
+                prefs.edit()
+                        .putString("apk_pending_install_uri", stagedUri.toString())
+                        .putBoolean("apk_pending_install_is_update", true)
+                        .putString("apk_pending_installer_cache_path", stagedApk.getAbsolutePath())
+                        .putString("apk_installer_stage", "waiting_install_permission")
+                        .putLong("apk_pending_started_at", System.currentTimeMillis())
+                        .commit();
+                try {
+                    startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + getPackageName())),
+                            REQ_UPDATE_INSTALL_PERMISSION);
+                    toast("请允许柠檬桌面安装未知应用，返回后继续更新");
+                } catch (Exception error) {
+                    AppLog.w(error, "Update unknown-app-source settings unavailable; opening App info");
+                    try {
+                        startActivityForResult(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:" + getPackageName())),
+                                REQ_UPDATE_INSTALL_PERMISSION);
+                        toast("请在应用信息中允许安装未知应用，然后返回继续更新");
+                    } catch (Exception fallbackError) {
+                        finishSystemInstallerFailure(true,
+                                "无法打开更新安装权限页面：" + safeInstallError(fallbackError));
+                    }
+                }
+                return;
+            }
+        }
+        prefs.edit().remove("apk_pending_install_uri").commit();
+        continueUpdateInstallerWithGrantedPermission(stagedUri, stagedApk);
+    }
+
+    private void continueUpdateInstallerWithGrantedPermission(Uri stagedUri, File stagedApk) {
+        if (stagedUri == null || stagedApk == null || !stagedApk.isFile()) {
+            finishSystemInstallerFailure(true, "授权返回后找不到更新 APK 暂存文件");
+            return;
+        }
+        android.content.pm.PackageInfo archive = getPackageManager().getPackageArchiveInfo(
+                stagedApk.getAbsolutePath(), 0);
+        if (archive == null || !getPackageName().equals(archive.packageName)) {
+            finishSystemInstallerFailure(true, "更新 APK 校验失败：包名与当前应用不一致");
+            return;
+        }
+        long archiveVersion = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ? archive.getLongVersionCode() : (long) archive.versionCode;
+        prefs.edit()
+                .putString("apk_pending_target_package", getPackageName())
+                .putLong("apk_pending_target_version_code", archiveVersion)
+                .putLong("apk_pending_target_previous_version_code", getInstalledVersionCode())
+                .putString("apk_pending_installer_cache_path", stagedApk.getAbsolutePath())
+                .putBoolean("apk_expected_package_change_observed", false)
+                .commit();
+
+        AppLog.i("Continue self-update installer sdk=%d package=%s version=%d path=%s",
+                Build.VERSION.SDK_INT, getPackageName(), archiveVersion, stagedApk.getAbsolutePath());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            recordInstallerStage("package_installer_api30_preparing");
+            new Thread(() -> installUpdateUsingPackageInstallerSession(stagedUri, null, true),
+                    "LemonLnch-UpdatePackageInstaller").start();
+        } else {
+            launchLegacySystemInstaller(stagedUri, true, null);
+        }
+    }
+
+    private void resumePendingInstallerPermissionFlow() {
+        resumePendingInstallerPermissionFlow(null);
+    }
+
+    /**
+     * Resumes only the flow whose Settings request just returned. The onResume
+     * fallback passes null and selects the most recently started pending flow.
+     * Update and file-transfer state are never used to resume one another.
+     */
+    private void resumePendingInstallerPermissionFlow(Boolean requestedUpdateFlow) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || prefs == null || !activityResumed) return;
+        statusHandler.postDelayed(() -> {
+            if (!activityResumed || isFinishing() || isDestroyed()) return;
+            String updateStage = prefs.getString("apk_installer_stage", "");
+            String transferStage = prefs.getString("file_transfer_apk_installer_stage", "");
+            boolean updatePending = "waiting_install_permission".equals(updateStage);
+            boolean transferPending = "waiting_install_permission".equals(transferStage);
+            if (requestedUpdateFlow != null) {
+                if (requestedUpdateFlow && !updatePending) return;
+                if (!requestedUpdateFlow && !transferPending) return;
+            }
+            if (!updatePending && !transferPending) return;
+
+            final boolean resumeUpdate;
+            if (requestedUpdateFlow != null) {
+                resumeUpdate = requestedUpdateFlow;
+            } else if (updatePending && transferPending) {
+                long updateStarted = prefs.getLong("apk_pending_started_at", 0L);
+                long transferStarted = prefs.getLong("file_transfer_apk_started_at", 0L);
+                resumeUpdate = updateStarted >= transferStarted;
+            } else {
+                resumeUpdate = updatePending;
+            }
+
+            String uriKey = resumeUpdate
+                    ? "apk_pending_install_uri" : "file_transfer_apk_pending_install_uri";
+            Uri pendingUri = null;
+            try {
+                String value = prefs.getString(uriKey, null);
+                if (!TextUtils.isEmpty(value)) pendingUri = Uri.parse(value);
+            } catch (Exception ignored) { }
+            File stagedApk = getPendingStagedInstallerFile(resumeUpdate);
+            if (pendingUri == null || stagedApk == null) {
+                finishSystemInstallerFailure(resumeUpdate,
+                        "安装权限页面返回后，找不到已暂存的 APK 文件");
+                return;
+            }
+
+            boolean permissionGranted = false;
+            try { permissionGranted = getPackageManager().canRequestPackageInstalls(); }
+            catch (Throwable error) {
+                AppLog.w(error, "Unable to recheck install permission after Settings flow=%s",
+                        resumeUpdate ? "self-update" : "file-transfer");
+            }
+            AppLog.i("Resuming %s installer after permission page granted=%s sdk=%d",
+                    resumeUpdate ? "self-update" : "file-transfer", permissionGranted, Build.VERSION.SDK_INT);
+            if (!permissionGranted) {
+                finishSystemInstallerFailure(resumeUpdate,
+                        "未授予安装未知来源应用权限，无法调用系统安装程序");
+                return;
+            }
+
+            pendingDownloadedUpdate = null;
+            pendingTransferInstall = null;
+            if (resumeUpdate) {
+                prefs.edit().putString("apk_installer_stage", "installer_permission_granted_resuming")
+                        .remove("apk_pending_install_uri").commit();
+                recordInstallerStage("installer_permission_granted_resuming");
+                continueUpdateInstallerWithGrantedPermission(pendingUri, stagedApk);
+            } else {
+                prefs.edit().putString("file_transfer_apk_installer_stage", "permission_granted_resuming")
+                        .remove("file_transfer_apk_pending_install_uri").commit();
+                AppLog.i("File-transfer install permission granted; resuming staged APK path=%s",
+                        stagedApk.getAbsolutePath());
+                continueFileTransferInstallerWithGrantedPermission(pendingUri, stagedApk);
+            }
+        }, 750L);
+    }
+
+    private long getInstalledPackageVersionCode(String packageName) {
+        if (TextUtils.isEmpty(packageName)) return -1L;
+        try {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(packageName, 0);
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? info.getLongVersionCode() : (long) info.versionCode;
+        } catch (Exception ignored) {
+            return -1L;
+        }
+    }
+
+    private boolean isExpectedInstallerPackageChangeObserved(boolean isUpdate) {
+        if (prefs == null) return false;
+        String observedKey = isUpdate
+                ? "apk_expected_package_change_observed"
+                : "file_transfer_apk_expected_package_change_observed";
+        if (prefs.getBoolean(observedKey, false)) return true;
+        String targetKey = isUpdate
+                ? "apk_pending_target_package" : "file_transfer_apk_target_package";
+        String versionKey = isUpdate
+                ? "apk_pending_target_version_code" : "file_transfer_apk_target_version_code";
+        String previousKey = isUpdate
+                ? "apk_pending_target_previous_version_code" : "file_transfer_apk_target_previous_version_code";
+        String targetPackage = prefs.getString(targetKey, null);
+        long expectedVersion = prefs.getLong(versionKey, -1L);
+        long previousVersion = prefs.getLong(previousKey, -1L);
+        if (TextUtils.isEmpty(targetPackage)) return false;
+        long installedVersion = getInstalledPackageVersionCode(targetPackage);
+        return installedVersion >= 0L && expectedVersion >= 0L
+                && installedVersion >= expectedVersion
+                && (previousVersion < 0L || installedVersion > previousVersion);
+    }
+
+    private void cleanupPendingInstallerCacheFile(boolean isUpdate) {
+        if (prefs == null) return;
+        String pathKey = isUpdate
+                ? "apk_pending_installer_cache_path" : "file_transfer_apk_installer_cache_path";
+        String path = prefs.getString(pathKey, null);
+        if (!TextUtils.isEmpty(path)) {
+            try {
+                File file = new File(path);
+                File cacheRoot = getCacheDir().getCanonicalFile();
+                File canonical = file.getCanonicalFile();
+                if (canonical.getPath().startsWith(cacheRoot.getPath() + File.separator)
+                        && canonical.isFile()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    canonical.delete();
+                }
+            } catch (Exception error) {
+                AppLog.w(error, "Unable to remove staged APK cache file flow=%s",
+                        isUpdate ? "self-update" : "file-transfer");
+            }
+        }
+        prefs.edit().remove(pathKey).commit();
+    }
+
+    private File getPendingStagedInstallerFile(boolean isUpdate) {
+        if (prefs == null) return null;
+        String path = prefs.getString(isUpdate
+                ? "apk_pending_installer_cache_path"
+                : "file_transfer_apk_installer_cache_path", null);
+        if (TextUtils.isEmpty(path)) return null;
+        try {
+            File candidate = new File(path).getCanonicalFile();
+            File cacheRoot = getCacheDir().getCanonicalFile();
+            if (!candidate.getPath().startsWith(cacheRoot.getPath() + File.separator)
+                    || !candidate.isFile() || candidate.length() <= 0L) return null;
+            return candidate;
+        } catch (Exception error) {
+            AppLog.w(error, "Unable to resolve staged APK cache path flow=%s",
+                    isUpdate ? "self-update" : "file-transfer");
             return null;
         }
     }
 
-    private boolean isPackageInstalled(String pkg) {
+    private void launchLegacySystemInstaller(Uri apkUri, boolean isUpdate, String previousFailure) {
+        launchLegacySystemInstaller(apkUri, isUpdate, previousFailure, true);
+    }
+
+    private void launchLegacySystemInstaller(Uri apkUri, boolean isUpdate, String previousFailure,
+                                             boolean allowPackageInstallerFallback) {
+        if (apkUri == null || !"content".equalsIgnoreCase(apkUri.getScheme())) {
+            finishSystemInstallerFailure(isUpdate,
+                    "安装器要求 content:// APK URI，但当前 URI 无效：" + apkUri);
+            return;
+        }
+
+        String failures = previousFailure == null ? "" : previousFailure;
+        int requestCode = isUpdate ? REQ_UPDATE_INSTALL_RESULT : REQ_TRANSFER_INSTALL_RESULT;
+
+        // Every Android 5-16 route uses a FileProvider content:// URI. Android 5-7.1
+        // has no per-source install permission. Android 8+ has already passed the
+        // canRequestPackageInstalls() permission gate in the self-update staging path.
+        // Prefer an actual system APK-installer Activity on every release, because a
+        // number of Android TV ROMs commit PackageInstaller sessions without showing
+        // their confirmation UI reliably.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            // Android 8-9 (API 26-28): REQUEST_INSTALL_PACKAGES permission is
+            // checked before entry, then ACTION_INSTALL_PACKAGE is tried first.
+            if (tryLaunchApkInstallerActivity(apkUri, Intent.ACTION_INSTALL_PACKAGE,
+                    isUpdate, requestCode, "system_installer_action_install_package_api26_29",
+                    "Android 8-10 ACTION_INSTALL_PACKAGE", true)) return;
+            failures = appendInstallFailure(failures, lastInstallerLaunchFailure);
+        }
+
+        // Android 5-7 and Android 10-16 use ACTION_VIEW + MIME + content:// as
+        // the primary Activity route. Android 11-16 rely on FileProvider and <queries>.
+        if (tryLaunchApkInstallerActivity(apkUri, Intent.ACTION_VIEW,
+                isUpdate, requestCode,
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+                        ? "system_installer_action_view_api21_25"
+                        : "system_installer_action_view_api26_plus",
+                "Android APK installer ACTION_VIEW", false)) return;
+        failures = appendInstallFailure(failures, lastInstallerLaunchFailure);
+
+        // Android 11+ (API 30-36): ACTION_VIEW is the primary FileProvider path;
+        // some OEM ROMs still expose only ACTION_INSTALL_PACKAGE, so try it as fallback.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (tryLaunchApkInstallerActivity(apkUri, Intent.ACTION_INSTALL_PACKAGE,
+                    isUpdate, requestCode, "system_installer_action_install_package_api29_plus_fallback",
+                    "Android 10+ ACTION_INSTALL_PACKAGE fallback", true)) return;
+            failures = appendInstallFailure(failures, lastInstallerLaunchFailure);
+        }
+
+        if (!allowPackageInstallerFallback) {
+            finishSystemInstallerFailure(isUpdate, failures.isEmpty()
+                    ? "设备没有可启动的系统 APK 安装 Activity" : failures);
+            return;
+        }
+
+        // Last resort for older Android builds: the same framework PackageInstaller
+        // session engine used by both flows. Keep the original flow selector so a
+        // File Transfer APK never reads self-update target/result preferences.
+        if (isUpdate) recordInstallerStage("package_installer_fallback_preparing");
+        else recordFileTransferInstallerStage("package_installer_fallback_preparing");
+        final String completeFailures = failures;
+        new Thread(() -> installApkUsingPackageInstallerSession(apkUri,
+                completeFailures, isUpdate, false), "LemonLnch-PackageInstallerFallback").start();
+    }
+
+    private String lastInstallerLaunchFailure = "";
+
+    private boolean tryLaunchApkInstallerActivity(Uri apkUri, String action,
+                                                   boolean isUpdate, int requestCode,
+                                                   String stage, String label,
+                                                   boolean returnResult) {
         try {
-            getPackageManager().getPackageInfo(pkg, 0);
+            Intent installer = new Intent(action);
+            installer.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            installer.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            installer.setClipData(ClipData.newUri(getContentResolver(), "APK", apkUri));
+            if (returnResult) installer.putExtra(Intent.EXTRA_RETURN_RESULT, true);
+
+            logResolvedInstaller(installer, label);
+            recordInstallerStage(stage);
+            if (prefs != null) {
+                prefs.edit().putLong("apk_system_installer_launched_at", System.currentTimeMillis())
+                        .putString("apk_system_installer_action", action)
+                        .commit();
+            }
+            // This launches the device's registered system APK installation Activity.
+            // Do not force a package name: AOSP, Google TV, Fire TV and OEM ROMs use
+            // different installer package/activity names.
+            startActivityForResult(installer, requestCode);
+            lastInstallerLaunchFailure = "";
+            toast(action.equals(Intent.ACTION_INSTALL_PACKAGE)
+                    ? "已打开系统应用安装程序，请在安装界面确认"
+                    : "已打开系统 APK 安装程序，请在安装界面确认");
+            AppLog.i("System installer Activity launched action=%s sdk=%d uri=%s",
+                    action, Build.VERSION.SDK_INT, apkUri);
             return true;
-        } catch (Exception e) {
+        } catch (Exception error) {
+            lastInstallerLaunchFailure = label + "启动失败：" + safeInstallError(error);
+            AppLog.e(error, "System APK installer Activity launch failed action=%s sdk=%d",
+                    action, Build.VERSION.SDK_INT);
+            if (prefs != null) prefs.edit().remove("apk_system_installer_launched_at")
+                .remove("apk_system_installer_last_launch_at")
+                .remove("apk_pending_user_action_launched_session_id")
+                    .remove("apk_system_installer_action").commit();
             return false;
         }
+    }
+
+    private void logResolvedInstaller(Intent intent, String label) {
+        try {
+            ResolveInfo resolved = getPackageManager().resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+            AppLog.i("%s resolved installer=%s", label,
+                    resolved != null && resolved.activityInfo != null
+                            ? resolved.activityInfo.packageName + "/" + resolved.activityInfo.name
+                            : "not-resolved-by-query; will attempt launch directly");
+        } catch (Exception error) {
+            AppLog.w(error, "%s resolveActivity query failed; will attempt direct launch", label);
+        }
+    }
+
+    /**
+     * Application update wrapper. The shared implementation also handles File Transfer;
+     * it only varies the target package, result namespace and Android-required user action.
+     */
+    private void installUpdateUsingPackageInstallerSession(Uri apkUri,
+                                                            String previousFailure,
+                                                            boolean allowLegacyFallback) {
+        installApkUsingPackageInstallerSession(apkUri, previousFailure, true, allowLegacyFallback);
+    }
+
+    /**
+     * One PackageInstaller implementation for both APK entry points.
+     * Android 5-10 use launchLegacySystemInstaller() through the same flow selector;
+     * Android 11+ use this shared session writer and the same status Activity.
+     */
+    private void installApkUsingPackageInstallerSession(Uri apkUri,
+                                                         String previousFailure,
+                                                         boolean isUpdate,
+                                                         boolean allowLegacyFallback) {
+        int sessionId = -1;
+        boolean committed = false;
+        PackageInstaller installer = null;
+        try {
+            if (apkUri == null || !"content".equalsIgnoreCase(apkUri.getScheme())) {
+                throw new IOException("安装 APK URI 无效：" + apkUri);
+            }
+            installer = getPackageManager().getPackageInstaller();
+            String targetKey = isUpdate
+                    ? "apk_pending_target_package" : "file_transfer_apk_target_package";
+            String targetPackage = prefs == null ? null : prefs.getString(targetKey, null);
+            if (TextUtils.isEmpty(targetPackage)) {
+                throw new IOException(isUpdate
+                        ? "无法读取更新 APK 的目标包名" : "无法读取文件快传 APK 的目标包名");
+            }
+
+            PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+                    PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                params.setAppPackageName(targetPackage);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // Only an eligible update of this launcher can request no-user-action.
+                // Third-party File Transfer APKs must always use Android's confirmation UI.
+                boolean qualifyingSelfUpdate = isUpdate && getPackageName().equals(targetPackage);
+                int userAction = qualifyingSelfUpdate
+                        ? PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED
+                        : PackageInstaller.SessionParams.USER_ACTION_REQUIRED;
+                params.setRequireUserAction(userAction);
+                AppLog.i("Shared PackageInstaller policy flow=%s target=%s requireUserAction=%s",
+                        isUpdate ? "self-update" : "file-transfer", targetPackage,
+                        qualifyingSelfUpdate ? "NOT_REQUIRED" : "REQUIRED");
+            }
+
+            long apkSize = -1L;
+            try (android.content.res.AssetFileDescriptor afd = getContentResolver()
+                    .openAssetFileDescriptor(apkUri, "r")) {
+                if (afd != null) apkSize = afd.getLength();
+            } catch (Exception sizeError) {
+                AppLog.w(sizeError, "Unable to read APK size flow=%s; stream until EOF",
+                        isUpdate ? "self-update" : "file-transfer");
+            }
+            if (apkSize > 0L) params.setSize(apkSize);
+
+            sessionId = installer.createSession(params);
+            String sessionKey = isUpdate
+                    ? "apk_install_package_session_id"
+                    : "file_transfer_apk_install_package_session_id";
+            prefs.edit().putInt(sessionKey, sessionId).commit();
+            if (isUpdate) recordInstallerStage("package_installer_writing_session");
+            else recordFileTransferInstallerStage("package_installer_writing_session");
+            AppLog.i("Shared PackageInstaller session created flow=%s id=%d target=%s size=%d sdk=%d",
+                    isUpdate ? "self-update" : "file-transfer", sessionId, targetPackage,
+                    apkSize, Build.VERSION.SDK_INT);
+
+            try (PackageInstaller.Session session = installer.openSession(sessionId)) {
+                InputStream rawInput = getContentResolver().openInputStream(apkUri);
+                if (rawInput == null) {
+                    throw new IOException("系统安装器无法读取 APK：" + apkUri);
+                }
+                try (InputStream input = new BufferedInputStream(rawInput);
+                     OutputStream output = session.openWrite("base.apk", 0L, apkSize)) {
+                    byte[] buffer = new byte[64 * 1024];
+                    int read;
+                    long total = 0L;
+                    while ((read = input.read(buffer)) != -1) {
+                        output.write(buffer, 0, read);
+                        total += read;
+                    }
+                    output.flush();
+                    if (total <= 0L) throw new IOException("APK 文件为空");
+                    if (apkSize > 0L && total != apkSize) {
+                        throw new IOException("APK 写入系统安装会话不完整：" + total + "/" + apkSize);
+                    }
+                    session.fsync(output);
+                }
+
+                Intent callback = new Intent(this,
+                        com.LemonLnch.service.ApkInstallStatusActivity.class);
+                callback.setAction(com.LemonLnch.service.ApkInstallStatusActivity.ACTION_INSTALL_STATUS);
+                callback.setData(Uri.parse("lemonlnch-install://"
+                        + (isUpdate ? "self-update" : "file-transfer") + "/session/" + sessionId));
+                callback.putExtra("is_update_install", isUpdate);
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    flags |= PendingIntent.FLAG_MUTABLE;
+                }
+                PendingIntent statusPendingIntent = PendingIntent.getActivity(
+                        this, sessionId, callback, flags);
+
+                if (isUpdate) recordInstallerStage("package_installer_committing");
+                else recordFileTransferInstallerStage("package_installer_committing");
+                AppLog.i("Shared PackageInstaller commit flow=%s id=%d target=%s",
+                        isUpdate ? "self-update" : "file-transfer", sessionId, targetPackage);
+                session.commit(statusPendingIntent.getIntentSender());
+                committed = true;
+            }
+
+            if (isUpdate) {
+                recordInstallerStage("package_installer_waiting_for_system_status");
+                AppLog.i("Self-update PackageInstaller session committed id=%d", sessionId);
+                runOnUiThread(() -> {
+                    setAppUpdateStatus("已提交系统安装器，等待安装确认/结果");
+                    toast("已提交应用更新，等待 Android 系统安装结果");
+                });
+            } else {
+                recordFileTransferInstallerStage("package_installer_waiting_for_user_confirmation");
+                AppLog.i("File-transfer PackageInstaller session committed id=%d", sessionId);
+                runOnUiThread(() -> toast("已提交文件快传 APK，请在系统安装界面确认安装"));
+            }
+        } catch (Exception error) {
+            AppLog.e(error, "Shared PackageInstaller failed flow=%s session=%d committed=%s",
+                    isUpdate ? "self-update" : "file-transfer", sessionId, committed);
+            if (sessionId >= 0 && !committed && installer != null) {
+                try {
+                    installer.abandonSession(sessionId);
+                } catch (Exception abandonError) {
+                    AppLog.w(abandonError, "Unable to abandon uncommitted APK session flow=%s id=%d",
+                            isUpdate ? "self-update" : "file-transfer", sessionId);
+                }
+            }
+            String reason = appendInstallFailure(previousFailure,
+                    "PackageInstaller 安装会话失败：" + safeInstallError(error));
+            if (committed) {
+                // Once committed, never submit the same APK through another installer.
+                if (isUpdate) {
+                    runOnUiThread(() -> {
+                        recordInstallerStage("package_installer_committed_waiting_status");
+                        toast("系统已接收应用更新任务，正在等待安装结果");
+                    });
+                } else {
+                    runOnUiThread(() -> {
+                        recordFileTransferInstallerStage("package_installer_committed_waiting_result");
+                        toast("系统已接收文件快传安装任务，正在等待安装结果");
+                    });
+                }
+                return;
+            }
+            final String failure = reason;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || !allowLegacyFallback) {
+                    finishSystemInstallerFailure(isUpdate, failure);
+                    return;
+                }
+                AppLog.w("Shared PackageInstaller failed before commit; use system APK installer flow=%s reason=%s",
+                        isUpdate ? "self-update" : "file-transfer", failure);
+                launchLegacySystemInstaller(apkUri, isUpdate, failure, false);
+            });
+        }
+    }
+
+    private void installerAbandonSession(int sessionId) {
+        getPackageManager().getPackageInstaller().abandonSession(sessionId);
+    }
+
+    private String appendInstallFailure(String current, String next) {
+        if (TextUtils.isEmpty(current)) return next;
+        return current + "；" + next;
+    }
+
+    private String safeInstallError(Exception error) {
+        String message = error.getMessage();
+        return TextUtils.isEmpty(message) ? error.getClass().getSimpleName() : message;
+    }
+
+    private void finishSystemInstallerFailure(boolean isUpdate, String reason) {
+        String message = (isUpdate ? "更新安装失败：" : "文件快传安装失败：") + reason;
+        String uriKey = isUpdate ? "apk_pending_install_uri" : "file_transfer_apk_pending_install_uri";
+        String resultPendingKey = isUpdate
+                ? "apk_install_result_pending" : "file_transfer_apk_install_result_pending";
+        String resultMessageKey = isUpdate
+                ? "apk_install_result_message" : "file_transfer_apk_install_result_message";
+        boolean transferResultAlreadyWritten = !isUpdate
+                && prefs.getBoolean("file_transfer_apk_result_written", false);
+        SharedPreferences.Editor editor = prefs.edit()
+                .remove(uriKey);
+        if (!transferResultAlreadyWritten) {
+            editor.putBoolean(resultPendingKey, true).putString(resultMessageKey, message);
+            if (!isUpdate) editor.putBoolean("file_transfer_apk_result_written", true);
+        }
+        if (isUpdate) {
+            editor.putBoolean("apk_install_result_is_update", true)
+                    .remove("apk_pending_install_is_update")
+                    .remove("apk_pending_previous_version_code")
+                    .remove("apk_pending_started_at")
+                    .remove("apk_legacy_session_fallback_attempted")
+                    .remove("apk_system_installer_launched_at")
+                    .remove("apk_system_installer_last_launch_at")
+                    .remove("apk_pending_user_action_launched_session_id")
+                    .remove("apk_expected_package_change_observed")
+                    .remove("apk_pending_target_package")
+                    .remove("apk_pending_target_version_code")
+                    .remove("apk_pending_target_previous_version_code")
+                    .remove("apk_install_package_session_id");
+        } else {
+            editor.remove("file_transfer_apk_previous_version_code")
+                    .remove("file_transfer_apk_started_at")
+                    .remove("file_transfer_apk_system_installer_launched_at")
+                    .remove("file_transfer_apk_system_installer_action")
+                    .remove("file_transfer_apk_system_installer_component")
+                    .remove("file_transfer_apk_expected_package_change_observed")
+                    .remove("file_transfer_apk_target_package")
+                    .remove("file_transfer_apk_target_version_code")
+                    .remove("file_transfer_apk_target_previous_version_code")
+                    .remove("file_transfer_apk_install_package_session_id")
+                    .remove("file_transfer_apk_pending_user_action_launched_session_id")
+                    .remove("file_transfer_apk_system_installer_last_launch_at")
+                    .remove("file_transfer_apk_installer_stage");
+        }
+        editor.commit();
+        cleanupPendingInstallerCacheFile(isUpdate);
+        toast(message);
+        finishApkInstallAttempt(isUpdate ? "self-update-installer-failed" : "file-transfer-installer-failed");
+        processPendingApkInstallResult();
+    }
+
+    /**
+     * Copy the selected APK through ContentResolver into app-private cache, then copy it
+     * again as Root into /data/local/tmp. PackageManager/system_server reads the staged
+     * shell_data_file, not the original emulated-storage FUSE path that caused:
+     * "System server has no access to read file context u:object_r:fuse:s0".
+     */
+    private void installApkViaRoot(Uri apkUri, File fallbackFile, boolean isUpdate) {
+        if (isUpdate) recordInstallerStage("root_install_update");
+        else recordFileTransferInstallerStage("root_installing");
+        toast("Root 正在暂存并安装 APK…");
+        new Thread(() -> {
+            File stagedInApp = null;
+            try {
+                stagedInApp = new File(getCacheDir(),
+                        "root_install_" + android.os.Process.myPid() + "_"
+                                + System.currentTimeMillis() + ".apk");
+                long copied = copyApkToPrivateCache(apkUri, fallbackFile, stagedInApp);
+                if (copied <= 0L || !stagedInApp.isFile()) {
+                    throw new IOException("安装包为空或无法读取");
+                }
+                android.content.pm.PackageInfo apkInfo = getPackageManager().getPackageArchiveInfo(
+                        stagedInApp.getAbsolutePath(), 0);
+                if (apkInfo == null || TextUtils.isEmpty(apkInfo.packageName)) {
+                    throw new IOException("安装包校验失败：文件不是有效 APK");
+                }
+
+                String targetPath = "/data/local/tmp/lemonlnch_install_"
+                        + android.os.Process.myPid() + "_" + System.currentTimeMillis() + ".apk";
+                String sourceQuoted = shellQuote(stagedInApp.getAbsolutePath());
+                String targetQuoted = shellQuote(targetPath);
+                String command = "cp " + sourceQuoted + " " + targetQuoted
+                        + " && chown shell:shell " + targetQuoted
+                        + " && chmod 644 " + targetQuoted
+                        + " && (restorecon " + targetQuoted
+                        + " 2>/dev/null || chcon u:object_r:shell_data_file:s0 "
+                        + targetQuoted + " 2>/dev/null || true)"
+                        + " && pm install -r " + targetQuoted
+                        + "; install_status=$?; rm -f " + targetQuoted
+                        + "; exit $install_status";
+                RootShell.Result result = RootShell.exec(command, 180000L);
+                String output = (result.output + "\n" + result.error).trim();
+                boolean installSucceeded = result.ok()
+                        && !output.toLowerCase(Locale.US).contains("failure")
+                        && !output.toLowerCase(Locale.US).contains("error:");
+                if (!installSucceeded) {
+                    throw new IOException(output.isEmpty()
+                            ? "pm install 退出码 " + result.code : output);
+                }
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        finishApkInstallAttempt("root-install-finished-after-activity-destroyed");
+                        return;
+                    }
+                    if (isUpdate) {
+                        setAppUpdateStatus("应用更新安装成功（Root 安装器已返回成功）");
+                        toast("应用更新安装成功");
+                    } else {
+                        prefs.edit()
+                                .putBoolean("file_transfer_apk_result_written", true)
+                                .putBoolean("file_transfer_apk_install_result_pending", true)
+                                .putString("file_transfer_apk_install_result_message", "文件快传安装成功（Root 安装器已返回成功）")
+                                .commit();
+                        toast("文件快传安装成功");
+                    }
+                    finishApkInstallAttempt("root-install-success");
+                    processPendingApkInstallResult();
+                });
+            } catch (Exception e) {
+                AppLog.e(e, "Root APK install failed; falling back to Android installer");
+                String reason = e.getMessage() == null ? e.toString() : e.getMessage();
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        finishApkInstallAttempt("root-install-failed-after-activity-destroyed");
+                        return;
+                    }
+                    toast("Root 安装失败：" + reason + "；正在切换系统安装器");
+                    if (isUpdate) {
+                        launchUpdateSystemPackageInstaller(apkUri, fallbackFile);
+                    } else {
+                        launchFileTransferSystemPackageInstaller(apkUri, fallbackFile);
+                    }
+                });
+            } finally {
+                if (stagedInApp != null && stagedInApp.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    stagedInApp.delete();
+                }
+            }
+        }, "LemonLnch-RootApkInstall").start();
+    }
+
+    private long copyApkToPrivateCache(Uri apkUri, File fallbackFile, File destination)
+            throws IOException {
+        IOException uriFailure = null;
+
+        if (apkUri != null) {
+            try {
+                InputStream raw = getContentResolver().openInputStream(apkUri);
+                if (raw == null) throw new IOException("ContentResolver 返回空 APK 输入流");
+                try (InputStream input = new BufferedInputStream(raw);
+                     OutputStream output = new BufferedOutputStream(new FileOutputStream(destination, false))) {
+                    long copied = copyInstallerStream(input, output);
+                    if (copied <= 0L) throw new IOException("URI 对应的 APK 文件为空");
+                    output.flush();
+                    return copied;
+                }
+            } catch (Exception error) {
+                uriFailure = error instanceof IOException
+                        ? (IOException) error
+                        : new IOException("无法通过 APK URI 读取文件：" + error.getMessage(), error);
+                AppLog.w(error, "Unable to read APK through ContentResolver; trying original transfer file");
+                if (destination.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    destination.delete();
+                }
+            }
+        }
+
+        if (fallbackFile != null && fallbackFile.isFile() && fallbackFile.length() > 0L) {
+            try (InputStream input = new BufferedInputStream(new java.io.FileInputStream(fallbackFile));
+                 OutputStream output = new BufferedOutputStream(new FileOutputStream(destination, false))) {
+                long copied = copyInstallerStream(input, output);
+                if (copied <= 0L) throw new IOException("原始快传 APK 文件为空");
+                output.flush();
+                return copied;
+            } catch (Exception fallbackError) {
+                if (destination.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    destination.delete();
+                }
+                String fallbackMessage = fallbackError.getMessage() == null
+                        ? fallbackError.getClass().getSimpleName() : fallbackError.getMessage();
+                String uriMessage = uriFailure == null ? ""
+                        : "；URI 读取失败：" + (uriFailure.getMessage() == null
+                                ? uriFailure.getClass().getSimpleName() : uriFailure.getMessage());
+                throw new IOException("无法读取 APK 原始文件：" + fallbackMessage + uriMessage,
+                        fallbackError);
+            }
+        }
+
+        if (uriFailure != null) throw uriFailure;
+        throw new IOException("APK URI 与原始文件均不可读取");
+    }
+
+    private long copyInstallerStream(InputStream input, OutputStream output) throws IOException {
+        byte[] buffer = new byte[64 * 1024];
+        long total = 0L;
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+            total += read;
+            output.write(buffer, 0, read);
+        }
+        return total;
+    }
+
+    private String shellQuote(String value) {
+        if (value == null) return "''";
+        return "'" + value.replace("'", "'\\''") + "'";
     }
 
     private void startFileTransferServer() {
@@ -2619,6 +4150,10 @@ public class MainActivity extends Activity {
     }
 
     private String uniqueFileName(String requested) {
+        return uniqueFileName(requested, 0);
+    }
+
+    private String uniqueFileName(String requested, int firstSuffix) {
         String name = sanitizeFileName(requested);
         String base = name;
         String ext = "";
@@ -2628,90 +4163,192 @@ public class MainActivity extends Activity {
             ext = name.substring(dot);
         }
         File downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-        String candidate = name;
-        int index = 1;
-        while (new File(downloadDir, candidate).exists() && index < 10000) {
-            candidate = base + " (" + index + ")" + ext;
-            index++;
+        for (int index = Math.max(0, firstSuffix); index < 10000; index++) {
+            String candidate = index == 0 ? name : base + " (" + index + ")" + ext;
+            if (!new File(downloadDir, candidate).exists() && !isDownloadNameInMediaStore(candidate)) {
+                return candidate;
+            }
         }
-        return candidate;
+        return base + " (" + System.currentTimeMillis() + ")" + ext;
     }
 
-    private TransferItem saveUploadedFile(String fileName, String mimeType, InputStream data, long length) throws IOException {
-        String safeName = uniqueFileName(fileName);
-        String resolvedMime = mimeType == null || mimeType.isEmpty() || "application/octet-stream".equalsIgnoreCase(mimeType)
-                ? guessMimeType(safeName) : mimeType;
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
-                values.put(MediaStore.Downloads.MIME_TYPE, resolvedMime);
-                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                values.put(MediaStore.Downloads.IS_PENDING, 1);
-                Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                if (uri != null) {
-                    try (OutputStream out = new BufferedOutputStream(getContentResolver().openOutputStream(uri))) {
-                        if (out == null) throw new IOException("无法写入 Download 文件");
-                        copyExactly(data, out, length);
-                    } catch (Exception e) {
-                        try { getContentResolver().delete(uri, null, null); } catch (Exception ignored) {}
-                        throw e;
-                    }
-                    ContentValues done = new ContentValues();
-                    done.put(MediaStore.Downloads.IS_PENDING, 0);
-                    getContentResolver().update(uri, done, null, null);
-                    return new TransferItem(safeName, uri, null, length, System.currentTimeMillis());
-                }
-            } catch (Exception e) {
-                AppLog.e(e, "MainActivity caught exception");
+    private boolean isDownloadNameInMediaStore(String displayName) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || TextUtils.isEmpty(displayName)) return false;
+        Cursor cursor = null;
+        try {
+            String relativePath = Environment.DIRECTORY_DOWNLOADS.endsWith("/")
+                    ? Environment.DIRECTORY_DOWNLOADS : Environment.DIRECTORY_DOWNLOADS + "/";
+            cursor = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    new String[]{MediaStore.MediaColumns._ID},
+                    MediaStore.MediaColumns.DISPLAY_NAME + "=? AND "
+                            + MediaStore.MediaColumns.RELATIVE_PATH + "=?",
+                    new String[]{displayName, relativePath}, null);
+            if (cursor != null && cursor.moveToFirst()) return true;
+            if (cursor != null) {
+                cursor.close();
+                cursor = null;
+            }
+            // Some vendor MediaProviders normalize or omit the trailing slash in
+            // RELATIVE_PATH. A name-only match is still a safe reason to choose a
+            // different filename instead of provoking a UNIQUE files._data failure.
+            cursor = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    new String[]{MediaStore.MediaColumns._ID},
+                    MediaStore.MediaColumns.DISPLAY_NAME + "=?",
+                    new String[]{displayName}, null);
+            return cursor != null && cursor.moveToFirst();
+        } catch (Exception error) {
+            AppLog.w(error, "Unable to check MediaStore Download name collision name=%s", displayName);
+            return false;
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Exception ignored) {}
             }
         }
+    }
 
-        Exception lastError = null;
-        try {
-            File downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-            if (!downloadDir.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                downloadDir.mkdirs();
-            }
-            if (downloadDir.exists() && downloadDir.canWrite()) {
+    private synchronized TransferItem saveUploadedFile(String fileName, String mimeType, File sourceFile, long length) throws IOException {
+        if (sourceFile == null || !sourceFile.isFile()) {
+            throw new IOException("上传临时文件不存在");
+        }
+        if (length < 0L || sourceFile.length() != length) {
+            throw new IOException("上传临时文件长度不匹配：expected=" + length + " actual=" + sourceFile.length());
+        }
+
+        String resolvedMime = mimeType == null || mimeType.isEmpty()
+                || "application/octet-stream".equalsIgnoreCase(mimeType)
+                ? guessMimeType(fileName) : mimeType;
+        File downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+
+        // Android 11+ with MANAGE_EXTERNAL_STORAGE: write directly to the public
+        // Download directory. Every attempt opens a fresh stream from sourceFile.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasAllFilesAccess()) {
+            File directOutput = null;
+            try {
+                if (!downloadDir.exists() && !downloadDir.mkdirs() && !downloadDir.isDirectory()) {
+                    throw new IOException("无法创建 Download 目录：" + downloadDir.getAbsolutePath());
+                }
+                String safeName = uniqueFileName(fileName);
                 File outFile = new File(downloadDir, safeName);
-                try (OutputStream out = new BufferedOutputStream(new FileOutputStream(outFile))) {
-                    copyExactly(data, out, length);
+                directOutput = outFile;
+                try (OutputStream out = new BufferedOutputStream(new FileOutputStream(outFile, false), 64 * 1024)) {
+                    copyFileExactly(sourceFile, out, length);
+                }
+                if (!outFile.isFile() || outFile.length() != length) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+                    throw new IOException("Download 文件写入后长度不匹配");
                 }
                 try {
-                    Intent scan = new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE);
-                    scan.setData(Uri.fromFile(outFile));
-                    sendBroadcast(scan);
-                } catch (Exception ignored) {}
-                return new TransferItem(safeName, null, outFile, outFile.length(), outFile.lastModified());
+                    MediaScannerConnection.scanFile(this,
+                            new String[]{outFile.getAbsolutePath()}, new String[]{resolvedMime}, null);
+                } catch (Exception scanError) {
+                    AppLog.w(scanError, "Unable to scan newly received Download file");
+                }
+                AppLog.i("File transfer saved to public Download path=%s bytes=%d", outFile.getAbsolutePath(), length);
+                return new TransferItem(safeName, null, outFile, length, outFile.lastModified());
+            } catch (Exception directError) {
+                if (directOutput != null && directOutput.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    directOutput.delete();
+                }
+                AppLog.w(directError, "Direct public Download write failed; trying MediaStore using staged source");
             }
-        } catch (Exception e) {
-            lastError = e;
-            AppLog.e(e, "MainActivity caught exception");
         }
 
-        try {
-            File appDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-            if (appDir == null) appDir = getExternalFilesDir(null);
-            if (appDir == null) appDir = getFilesDir();
-            if (!appDir.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                appDir.mkdirs();
+        // Android 10+ scoped-storage fallback. MediaStore may reject a stale duplicate
+        // _data row on insert/update; retry with a different name and a fresh file stream.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Exception lastMediaError = null;
+            for (int attempt = 0; attempt < 8; attempt++) {
+                Uri uri = null;
+                String safeName = uniqueFileName(fileName, attempt);
+                try {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.Downloads.MIME_TYPE, resolvedMime);
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+                    uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) throw new IOException("MediaStore 无法创建 Download 文件记录");
+
+                    try (InputStream fileIn = new BufferedInputStream(new FileInputStream(sourceFile), 64 * 1024);
+                         OutputStream out = new BufferedOutputStream(getContentResolver().openOutputStream(uri, "w"), 64 * 1024)) {
+                        if (out == null) throw new IOException("MediaStore 返回空输出流");
+                        copyExactly(fileIn, out, length);
+                    }
+
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.Downloads.IS_PENDING, 0);
+                    int updated = getContentResolver().update(uri, done, null, null);
+                    if (updated <= 0) throw new IOException("MediaStore 无法完成 Download 文件发布");
+                    AppLog.i("File transfer saved through MediaStore name=%s bytes=%d attempt=%d",
+                            safeName, length, attempt + 1);
+                    return new TransferItem(safeName, uri, null, length, System.currentTimeMillis());
+                } catch (Exception mediaError) {
+                    lastMediaError = mediaError;
+                    AppLog.w(mediaError, "MediaStore file transfer attempt %d failed name=%s", attempt + 1, safeName);
+                    if (uri != null) {
+                        try { getContentResolver().delete(uri, null, null); }
+                        catch (Exception deleteError) { AppLog.w(deleteError, "Unable to delete failed MediaStore transfer row"); }
+                    }
+                }
             }
-            File outFile = new File(appDir, safeName);
-            try (OutputStream out = new BufferedOutputStream(new FileOutputStream(outFile))) {
-                copyExactly(data, out, length);
+            if (lastMediaError != null) {
+                AppLog.w(lastMediaError, "All MediaStore Download save attempts failed; using app-private fallback");
             }
-            return new TransferItem(safeName, null, outFile, outFile.length(), outFile.lastModified());
-        } catch (Exception e) {
-            AppLog.e(e, "MainActivity caught exception");
-            if (lastError != null) {
-                throw new IOException("无法保存文件: " + lastError.getMessage() + " / " + e.getMessage(), e);
-            }
-            throw new IOException("无法保存文件: " + e.getMessage(), e);
         }
+
+        // Legacy Android or a restricted vendor storage provider: retain a durable
+        // private copy rather than reusing an already-consumed network/input stream.
+        File appDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (appDir == null) appDir = getExternalFilesDir(null);
+        if (appDir == null) appDir = getFilesDir();
+        if (!appDir.exists() && !appDir.mkdirs() && !appDir.isDirectory()) {
+            throw new IOException("无法创建应用文件目录：" + appDir.getAbsolutePath());
+        }
+        String safeName = uniqueNameInDirectory(fileName, appDir);
+        File outFile = new File(appDir, safeName);
+        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(outFile, false), 64 * 1024)) {
+            copyFileExactly(sourceFile, out, length);
+        } catch (Exception error) {
+            //noinspection ResultOfMethodCallIgnored
+            outFile.delete();
+            throw new IOException("无法保存文件到 Download 或应用目录：" + error.getMessage(), error);
+        }
+        if (outFile.length() != length) {
+            //noinspection ResultOfMethodCallIgnored
+            outFile.delete();
+            throw new IOException("应用目录文件写入后长度不匹配");
+        }
+        AppLog.i("File transfer saved to app-private fallback path=%s bytes=%d", outFile.getAbsolutePath(), length);
+        return new TransferItem(safeName, null, outFile, length, outFile.lastModified());
+    }
+
+    private void copyFileExactly(File sourceFile, OutputStream out, long expectedLength) throws IOException {
+        if (sourceFile == null || !sourceFile.isFile() || sourceFile.length() != expectedLength) {
+            throw new IOException("上传临时文件缺失或长度变化");
+        }
+        try (InputStream in = new BufferedInputStream(new FileInputStream(sourceFile), 64 * 1024)) {
+            copyExactly(in, out, expectedLength);
+        }
+    }
+
+    private String uniqueNameInDirectory(String requested, File directory) {
+        String name = sanitizeFileName(requested);
+        String base = name;
+        String ext = "";
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) {
+            base = name.substring(0, dot);
+            ext = name.substring(dot);
+        }
+        int index = 0;
+        String candidate;
+        do {
+            candidate = index == 0 ? name : base + " (" + index + ")" + ext;
+            index++;
+        } while (new File(directory, candidate).exists() && index < 10000);
+        return candidate;
     }
 
     private void copyExactly(InputStream in, OutputStream out, long length) throws IOException {
@@ -3172,9 +4809,7 @@ public class MainActivity extends Activity {
                         try (OutputStream tempOut = new BufferedOutputStream(new FileOutputStream(temp), 64 * 1024)) {
                             copyExactly(in, tempOut, contentLength);
                         }
-                        try (InputStream tempIn = new BufferedInputStream(new java.io.FileInputStream(temp), 64 * 1024)) {
-                            item = saveUploadedFile(fileName, mimeType, tempIn, temp.length());
-                        }
+                        item = saveUploadedFile(fileName, mimeType, temp, temp.length());
                     } finally {
                         //noinspection ResultOfMethodCallIgnored
                         temp.delete();
@@ -3284,8 +4919,8 @@ public class MainActivity extends Activity {
                 throw new IOException("Invalid multipart data (boundary not found)");
             }
 
-            try (InputStream tempIn = new BufferedInputStream(new java.io.FileInputStream(temp), 64 * 1024)) {
-                return saveUploadedFile(fileName, mimeType, tempIn, temp.length());
+            try {
+                return saveUploadedFile(fileName, mimeType, temp, temp.length());
             } finally {
                 //noinspection ResultOfMethodCallIgnored
                 temp.delete();

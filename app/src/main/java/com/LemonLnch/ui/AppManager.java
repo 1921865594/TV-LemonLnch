@@ -13,6 +13,7 @@ import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Handler;
@@ -57,7 +58,9 @@ public class AppManager {
     private boolean destroyed;
     private int gridApplyGeneration;
     private int lastGridCellWidth = -1;
+    private int lastGridContentWidth = -1;
     private int lastGridColumns = -1;
+    private List<MainActivity.AppEntry> lastAppliedEntries = new ArrayList<>();
     private boolean lastHideAppTitles;
     private final Map<String, MainActivity.AppEntry> displayedEntries = new LinkedHashMap<>();
 
@@ -187,14 +190,23 @@ public class AppManager {
         if (grid == null || destroyed) return;
 
         int columns = Math.max(1, activity.appsPerRow());
-        int padH = activity.horizontalPaddingDp();
-        int gridWidth = activity.getResources().getDisplayMetrics().widthPixels - activity.dp(padH * 2);
-        int cellWidth = Math.max(activity.dp(150), gridWidth / columns);
+        // Use the actual GridLayout width after its parent has applied content padding.
+        // A fixed 150dp minimum made 6/7-column layouts wider than the available TV
+        // viewport, so the right side of app cards was clipped and looked magnified.
+        int gridWidth = grid.getWidth() - grid.getPaddingLeft() - grid.getPaddingRight();
+        if (gridWidth <= 0) {
+            int fallbackWidthDp = Math.max(1, activity.screenWidthDp
+                    - activity.horizontalPaddingDp() * 2);
+            gridWidth = activity.dp(fallbackWidthDp);
+        }
+        int cellWidth = Math.max(activity.dp(1), gridWidth / columns);
+        lastAppliedEntries = new ArrayList<>(entries);
         boolean hideTitles = activity.prefs.getBoolean("hide_app_titles", false);
-        boolean forceRecreate = cellWidth != lastGridCellWidth || columns != lastGridColumns
-                || hideTitles != lastHideAppTitles;
+        boolean forceRecreate = cellWidth != lastGridCellWidth || gridWidth != lastGridContentWidth
+                || columns != lastGridColumns || hideTitles != lastHideAppTitles;
         if (grid.getColumnCount() != columns) grid.setColumnCount(columns);
         lastGridCellWidth = cellWidth;
+        lastGridContentWidth = gridWidth;
         lastGridColumns = columns;
         lastHideAppTitles = hideTitles;
 
@@ -283,6 +295,16 @@ public class AppManager {
             }
         };
         targetGrid.post(applyNextBatch);
+    }
+
+    /** Rebuild only when the app grid's actual viewport width changes after first layout. */
+    void onAppsGridLayoutChanged() {
+        if (destroyed || activity.appsGrid == null || lastAppliedEntries.isEmpty()) return;
+        GridLayout grid = activity.appsGrid;
+        int measuredWidth = grid.getWidth() - grid.getPaddingLeft() - grid.getPaddingRight();
+        if (measuredWidth > 0 && measuredWidth != lastGridContentWidth) {
+            applyDisplayEntries(new ArrayList<>(lastAppliedEntries));
+        }
     }
 
     private View findGridChild(GridLayout grid, String packageName) {
@@ -597,15 +619,20 @@ public class AppManager {
         FrameLayout card = new FrameLayout(activity);
         card.setFocusable(true);
         card.setClickable(true);
+        // App-list focus feedback is a ring, not a size transform. The global focus
+        // listener must not enlarge this tile beyond its grid cell.
+        FocusEffects.disableScale(card);
         card.setClipToOutline(true);
         card.setBackgroundResource(hasBanner ? R.drawable.app_card_banner : R.drawable.app_card);
         if (hasBanner) {
             card.setForeground(activity.getResources().getDrawable(R.drawable.app_card_banner_foreground));
         }
         int cardWidth = cellWidth - activity.dp(16);
-        int cardHeight = Math.max(activity.dp(78), Math.round(cardWidth * 9f / 16f));
-        card.setPadding(colorCard ? activity.dp(18) : 0, colorCard ? activity.dp(8) : 0,
-                colorCard ? activity.dp(16) : 0, colorCard ? activity.dp(8) : 0);
+        int cardHeight = Math.max(activity.dp(56), Math.round(cardWidth * 9f / 16f));
+        int iconCardHorizontalPadding = Math.min(activity.dp(18),
+                Math.max(activity.dp(4), cardWidth / 12));
+        card.setPadding(colorCard ? iconCardHorizontalPadding : 0, colorCard ? activity.dp(8) : 0,
+                colorCard ? iconCardHorizontalPadding : 0, colorCard ? activity.dp(8) : 0);
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(cardWidth, cardHeight);
         cell.addView(card, cardLp);
 
@@ -613,7 +640,7 @@ public class AppManager {
         if (entry.isFolder) {
             addFolderPreview(pm, card, entry, cardWidth, cardHeight);
         } else if (hasBanner) {
-            icon.setImageDrawable(entry.banner);
+            icon.setImageDrawable(loadAppBanner(entry));
             icon.setScaleType(ImageView.ScaleType.FIT_XY);
             card.addView(icon, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         } else {
@@ -623,7 +650,9 @@ public class AppManager {
             card.setBackground(buildIconCardBackground(baseColor));
             icon.setImageDrawable(appIcon);
             icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            int iconSize = Math.min(activity.dp(62), cardHeight - activity.dp(20));
+            int iconSize = Math.min(activity.dp(62), Math.min(cardHeight - activity.dp(20),
+                    Math.max(activity.dp(28), Math.round(cardWidth * 0.38f))));
+            int iconTextGap = cardWidth < activity.dp(140) ? activity.dp(8) : activity.dp(18);
             FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(iconSize, iconSize, Gravity.LEFT | Gravity.CENTER_VERTICAL);
             card.addView(icon, iconLp);
 
@@ -637,7 +666,7 @@ public class AppManager {
             cardLabel.setMaxLines(1);
             cardLabel.setEllipsize(TextUtils.TruncateAt.END);
             FrameLayout.LayoutParams textLp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL);
-            textLp.leftMargin = iconSize + activity.dp(18);
+            textLp.leftMargin = iconSize + iconTextGap;
             card.addView(cardLabel, textLp);
         }
 
@@ -697,7 +726,7 @@ public class AppManager {
         });
         card.setOnFocusChangeListener((v, hasFocus) -> {
             if (hasFocus) keepFocusedCardFullyVisible(v);
-            animateFocus(v, hasFocus, 1.08f);
+            FocusEffects.applyWithoutScale(v, hasFocus, activity);
             if (showTitleBelow) {
                 label.setTextColor(hasFocus ? Color.WHITE : Color.argb(222, 255, 255, 255));
                 label.setShadowLayer(hasFocus ? activity.dp(4) : 0, 0, hasFocus ? activity.dp(2) : 0, Color.argb(180, 0, 0, 0));
@@ -710,12 +739,53 @@ public class AppManager {
     }
 
     Drawable loadAppIcon(PackageManager pm, MainActivity.AppEntry entry) {
-        if (entry.icon != null) return entry.icon;
+        Drawable source = entry == null ? null : entry.icon;
+        if (source == null) {
+            try {
+                if (entry != null && entry.info != null) source = entry.info.loadIcon(pm);
+            } catch (Exception ignored) {
+            }
+        }
+        if (source == null) source = activity.getResources().getDrawable(R.mipmap.ic_launcher);
+        return copyDrawableForView(source);
+    }
+
+    /** Each ImageView must own its Drawable instance; Android Drawable bounds are mutable. */
+    Drawable loadAppBanner(MainActivity.AppEntry entry) {
+        return copyDrawableForView(entry == null ? null : entry.banner);
+    }
+
+    private Drawable copyDrawableForView(Drawable source) {
+        if (source == null) return null;
         try {
-            if (entry.info != null) return entry.info.loadIcon(pm);
+            Drawable.ConstantState state = source.getConstantState();
+            if (state != null) return state.newDrawable(activity.getResources()).mutate();
         } catch (Exception ignored) {
         }
-        return activity.getResources().getDrawable(R.mipmap.ic_launcher);
+        if (source instanceof BitmapDrawable) {
+            Bitmap bitmap = ((BitmapDrawable) source).getBitmap();
+            if (bitmap != null) return new BitmapDrawable(activity.getResources(), bitmap);
+        }
+
+        // Rare custom Drawables may not expose ConstantState. Rasterize a private copy
+        // while restoring the source bounds so another page's ImageView is untouched.
+        int width = source.getIntrinsicWidth();
+        int height = source.getIntrinsicHeight();
+        if (width <= 0) width = activity.dp(96);
+        if (height <= 0) height = activity.dp(96);
+        float scale = Math.min(1f, 512f / Math.max(width, height));
+        width = Math.max(1, Math.round(width * scale));
+        height = Math.max(1, Math.round(height * scale));
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        Rect oldBounds = new Rect(source.getBounds());
+        try {
+            source.setBounds(0, 0, width, height);
+            source.draw(canvas);
+        } finally {
+            source.setBounds(oldBounds);
+        }
+        return new BitmapDrawable(activity.getResources(), bitmap);
     }
 
     GradientDrawable buildIconCardBackground(int baseColor) {
@@ -735,8 +805,13 @@ public class AppManager {
             int size = activity.dp(56);
             Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             Canvas canvas = new Canvas(bitmap);
-            drawable.setBounds(0, 0, size, size);
-            drawable.draw(canvas);
+            Rect oldBounds = new Rect(drawable.getBounds());
+            try {
+                drawable.setBounds(0, 0, size, size);
+                drawable.draw(canvas);
+            } finally {
+                drawable.setBounds(oldBounds);
+            }
             long r = 0, g = 0, b = 0, count = 0;
             for (int y = 0; y < size; y += 4) {
                 for (int x = 0; x < size; x += 4) {
@@ -821,7 +896,7 @@ public class AppManager {
 
         ImageView image = new ImageView(activity);
         if (entry.banner != null) {
-            image.setImageDrawable(entry.banner);
+            image.setImageDrawable(loadAppBanner(entry));
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
             mini.addView(image, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         } else {
@@ -876,8 +951,8 @@ public class AppManager {
             if (cell instanceof LinearLayout && ((LinearLayout) cell).getChildCount() > 0) {
                 View card = ((LinearLayout) cell).getChildAt(0);
                 card.requestFocus();
-                card.animate().scaleX(1.12f).scaleY(1.12f).setDuration(80)
-                        .withEndAction(() -> card.animate().scaleX(1.08f).scaleY(1.08f).setDuration(90).start())
+                card.animate().alpha(0.84f).setDuration(80)
+                        .withEndAction(() -> card.animate().alpha(1f).setDuration(90).start())
                         .start();
             }
         });
@@ -1034,8 +1109,8 @@ public class AppManager {
         if (focused != null) {
             focused.animate().cancel();
             focused.setRotation(0f);
-            focused.setScaleX(1.07f);
-            focused.setScaleY(1.07f);
+            focused.setScaleX(1f);
+            focused.setScaleY(1f);
             focused.requestFocus();
         }
         activity.toast("Position saved");

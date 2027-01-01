@@ -1030,7 +1030,7 @@ public class DialogUtils {
 
         ImageView image = new ImageView(activity);
         if (hasBanner) {
-            image.setImageDrawable(entry.banner);
+            image.setImageDrawable(activity.appManager.loadAppBanner(entry));
             image.setScaleType(ImageView.ScaleType.FIT_XY);
             card.addView(image, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         } else {

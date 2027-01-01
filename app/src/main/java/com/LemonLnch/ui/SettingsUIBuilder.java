@@ -34,7 +34,9 @@ import android.widget.TextView;
 
 import com.LemonLnch.R;
 
+import java.text.Collator;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -210,6 +212,12 @@ public class SettingsUIBuilder {
             addOption(options, activity.getString(R.string.auto_clean_whitelist_setting),
                     activity.getString(R.string.auto_clean_whitelist_desc),
                     false, v -> showWhitelistDialog());
+            addOption(options, activity.getString(R.string.auto_clean_now),
+                    activity.getString(R.string.auto_clean_now_desc),
+                    false, v -> {
+                        activity.rememberSettingsState(v, activity.getString(R.string.auto_clean_now));
+                        activity.cleanMemoryAndRestorePreview(true);
+                    });
 
             // ===== 新增：隐藏应用管理 =====
             addHeading(options, "隐藏应用管理");
@@ -220,6 +228,15 @@ public class SettingsUIBuilder {
             addHeading(options, activity.getString(R.string.controls_remote_boot));
             addToggle(options, activity.getString(R.string.controls_override_back), activity.getString(R.string.controls_override_back_desc), "override_back_exit", activity.getString(R.string.section_controls));
             addToggle(options, activity.getString(R.string.controls_start_boot), activity.getString(R.string.controls_start_boot_desc), "start_on_boot", activity.getString(R.string.section_controls));
+            if (activity.prefs.getBoolean("start_on_boot", true)) {
+                Set<String> selectedBootApps = activity.prefs.getStringSet("boot_start_apps", Collections.<String>emptySet());
+                String bootAppsSummary = activity.getString(R.string.controls_boot_apps_desc, selectedBootApps == null ? 0 : selectedBootApps.size());
+                String bootAppsTitle = activity.getString(R.string.controls_boot_apps);
+                addOption(options, bootAppsTitle, bootAppsSummary, false, v -> {
+                    activity.rememberSettingsState(v, bootAppsTitle);
+                    showBootAppsDialog();
+                });
+            }
             addToggle(options, activity.getString(R.string.controls_auto_wake), activity.getString(R.string.controls_auto_wake_desc), "auto_open_on_wake", activity.getString(R.string.section_controls));
             addHeading(options, activity.getString(R.string.controls_accessibility));
             addOption(options, activity.getString(R.string.controls_allow_restricted), activity.getString(R.string.controls_allow_restricted_desc), false, v -> {
@@ -294,6 +311,7 @@ public class SettingsUIBuilder {
                 activity.toast(activity.getString(R.string.about_reset_toast));
                 activity.showHome();
             });
+            addGithubRepositoryQr(options);
             return;
         }
         if (activity.getString(R.string.section_help).equals(selected)) {
@@ -643,6 +661,103 @@ public class SettingsUIBuilder {
         options.addView(row, lp);
     }
 
+    private void showBootAppsDialog() {
+        List<MemoryCleaner.AppInfo> apps = activity.memoryCleaner.getInstalledApps();
+        for (int i = apps.size() - 1; i >= 0; i--) {
+            if (activity.getPackageName().equals(apps.get(i).packageName)) apps.remove(i);
+        }
+        Collator appLabelCollator = Collator.getInstance(Locale.getDefault());
+        Collections.sort(apps, (left, right) -> appLabelCollator.compare(left.label, right.label));
+        if (apps.isEmpty()) {
+            activity.toast(activity.getString(R.string.controls_boot_apps_empty));
+            return;
+        }
+
+        Set<String> savedSelection = new HashSet<>(activity.prefs.getStringSet(
+                "boot_start_apps", Collections.<String>emptySet()));
+        Map<String, Boolean> checkedMap = new java.util.HashMap<>();
+
+        LinearLayout container = new LinearLayout(activity);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(activity.dp(16), activity.dp(8), activity.dp(16), activity.dp(8));
+
+        TextView hint = new TextView(activity);
+        hint.setText(R.string.controls_boot_apps_dialog_hint);
+        hint.setTextColor(Color.argb(180, 255, 255, 255));
+        hint.setTextSize(14);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(-1, -2);
+        hintLp.bottomMargin = activity.dp(10);
+        container.addView(hint, hintLp);
+
+        ScrollView scrollView = new ScrollView(activity);
+        scrollView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        scrollView.setFillViewport(false);
+        int maxListHeight = activity.dp(Math.min(520, Math.max(260, Math.round(activity.screenHeightDp * 0.58f))));
+        container.addView(scrollView, new LinearLayout.LayoutParams(-1, maxListHeight));
+
+        LinearLayout listLayout = new LinearLayout(activity);
+        listLayout.setOrientation(LinearLayout.VERTICAL);
+        scrollView.addView(listLayout, new ScrollView.LayoutParams(-1, -2));
+
+        for (MemoryCleaner.AppInfo app : apps) {
+            boolean initiallyChecked = savedSelection.contains(app.packageName);
+            checkedMap.put(app.packageName, initiallyChecked);
+
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(activity.dp(10), activity.dp(5), activity.dp(10), activity.dp(5));
+            row.setBackgroundResource(R.drawable.settings_option);
+            row.setFocusable(true);
+            row.setClickable(true);
+            row.setOnFocusChangeListener((v, hasFocus) -> animateFocus(v, hasFocus, 1.0f));
+
+            ImageView iconView = new ImageView(activity);
+            iconView.setImageDrawable(app.icon);
+            iconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(activity.dp(42), activity.dp(42));
+            iconLp.rightMargin = activity.dp(12);
+            row.addView(iconView, iconLp);
+
+            TextView nameView = new TextView(activity);
+            nameView.setText(app.label);
+            nameView.setTextColor(Color.WHITE);
+            nameView.setTextSize(17);
+            nameView.setSingleLine(true);
+            nameView.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(nameView, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            android.widget.CheckBox checkBox = new android.widget.CheckBox(activity);
+            checkBox.setChecked(initiallyChecked);
+            checkBox.setFocusable(false);
+            checkBox.setClickable(false);
+            checkBox.setOnCheckedChangeListener((buttonView, isChecked) ->
+                    checkedMap.put(app.packageName, isChecked));
+            row.addView(checkBox, new LinearLayout.LayoutParams(activity.dp(52), activity.dp(48)));
+            row.setOnClickListener(v -> checkBox.setChecked(!checkBox.isChecked()));
+
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, activity.dp(58));
+            rowLp.bottomMargin = activity.dp(6);
+            listLayout.addView(row, rowLp);
+        }
+
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(activity)
+                .setTitle(R.string.controls_boot_apps_dialog_title)
+                .setView(container)
+                .setNegativeButton(R.string.action_cancel, null)
+                .setPositiveButton(R.string.common_save, (dialogInterface, which) -> {
+                    Set<String> newSelection = new HashSet<>();
+                    for (Map.Entry<String, Boolean> entry : checkedMap.entrySet()) {
+                        if (Boolean.TRUE.equals(entry.getValue())) newSelection.add(entry.getKey());
+                    }
+                    activity.prefs.edit().putStringSet("boot_start_apps", newSelection).apply();
+                    activity.toast(activity.getString(R.string.controls_boot_apps_saved));
+                    activity.showSettings(activity.getString(R.string.section_controls));
+                })
+                .create();
+        dialog.show();
+    }
+
     private void showWhitelistDialog() {
         java.util.List<MemoryCleaner.AppInfo> apps = activity.memoryCleaner.getInstalledApps();
         if (apps.isEmpty()) {
@@ -747,10 +862,10 @@ public class SettingsUIBuilder {
     }
 
     private void addToggle(LinearLayout options, String title, String subtitle, String key, String section) {
-        boolean isChecked = activity.prefs.getBoolean(key, false);
+        boolean isChecked = activity.prefBool(key);
         addOption(options, title, subtitle, isChecked, v -> {
             activity.rememberSettingsState(v, title);
-            boolean newValue = !activity.prefs.getBoolean(key, false);
+            boolean newValue = !activity.prefBool(key);
             if (key.equals("live_preview_enabled")) {
                 activity.setLivePreviewEnabled(newValue);
                 return;
@@ -896,6 +1011,45 @@ public class SettingsUIBuilder {
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, activity.dp(72));
         rowLp.bottomMargin = activity.dp(12);
         options.addView(row, rowLp);
+    }
+
+    private void addGithubRepositoryQr(LinearLayout options) {
+        final String repositoryUrl = "https://github.com/1921865594/TV-LemonLnch";
+
+        LinearLayout section = new LinearLayout(activity);
+        section.setOrientation(LinearLayout.VERTICAL);
+        section.setGravity(Gravity.CENTER_HORIZONTAL);
+        section.setClipChildren(false);
+        section.setClipToPadding(false);
+        LinearLayout.LayoutParams sectionLp = new LinearLayout.LayoutParams(-1, -2);
+        sectionLp.topMargin = activity.dp(6);
+        sectionLp.bottomMargin = activity.dp(20);
+        options.addView(section, sectionLp);
+
+        TextView title = new TextView(activity);
+        title.setText("访问GitHub仓库");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(24);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(-1, -2);
+        titleLp.bottomMargin = activity.dp(12);
+        section.addView(title, titleLp);
+
+        ImageView qrImage = new ImageView(activity);
+        qrImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrImage.setAdjustViewBounds(true);
+        qrImage.setBackgroundColor(Color.WHITE);
+        int qrPadding = activity.dp(8);
+        qrImage.setPadding(qrPadding, qrPadding, qrPadding, qrPadding);
+        qrImage.setContentDescription("GitHub仓库二维码：" + repositoryUrl);
+        qrImage.setImageBitmap(activity.generateQRCode(repositoryUrl));
+
+        int qrSizeDp = Math.max(150, Math.min(210, Math.round(activity.screenWidthDp * 0.21f)));
+        LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(
+                activity.dp(qrSizeDp), activity.dp(qrSizeDp));
+        qrLp.gravity = Gravity.CENTER_HORIZONTAL;
+        section.addView(qrImage, qrLp);
     }
 
     private void addHeading(LinearLayout options, String text) {

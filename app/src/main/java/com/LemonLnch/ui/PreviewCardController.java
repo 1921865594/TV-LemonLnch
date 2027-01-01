@@ -3,6 +3,7 @@ package com.LemonLnch.ui;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Build;
@@ -10,7 +11,6 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.RemoteException;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.Surface;
@@ -20,54 +20,114 @@ import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+
 import com.LemonLnch.R;
+import com.LemonLnch.service.BootReceiver;
+import com.LemonLnch.system.RootShell;
 import com.tv.player.IPlayerCallback;
 import com.tv.player.IPlayerService;
+import com.weekd.miracastreceiver.util.AppLog;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Keeps the Lemon TV live-preview service attached to the launcher card.
+ *
+ * The service is started independently of the companion UI. AIDL health polling is isolated
+ * from the launcher main thread, and a Surface re-attachment resumes the existing stream rather
+ * than restarting its manifest/network request. A one-shot boot-only activity warm-up is used
+ * only after the card has failed to render its first frame.
+ */
 public final class PreviewCardController implements SurfaceHolder.Callback {
     private static final String PLAYER_PACKAGE = "com.lemoniptv.lite";
-    private static final String PLAYER_SERVICE = "top.yogiczy.lemonlnch.preview.PreviewService";
+    private static final String PLAYER_SERVICE = "top.yogiczy.mytv.preview.PreviewService";
     private static final String PLAYER_MAIN_ACTIVITY = "top.yogiczy.mytv.activities.LeanbackActivity";
-    private static final int RETRY_LIMIT = 60;
-    private static final long RETRY_BASE_DELAY_MS = 500L;
-    private static final long RETRY_MAX_DELAY_MS = 3000L;
-    private static final long CHECK_INTERVAL_MS = 5000L;
-    private static final long REFRESH_COOLDOWN_MS = 8000L;
-    // A slow live stream can remain buffering for several seconds; do not restart it
-    // every health-check tick. Only recover a loading stream after this upper bound.
-    private static final long LOADING_RECOVERY_TIMEOUT_MS = 30000L;
-    private static final long LOADING_CHECK_INTERVAL_MS = 1000L;
-    // 防抖：两次 forceRecover 之间至少间隔 1500ms，避免 onResume + onWindowFocusChanged 重复恢复
-    private static final long RECOVERY_DEBOUNCE_MS = 1500L;
+    private static final String PLAYER_BOOTSTRAP_ACTIVITY = "top.yogiczy.mytv.preview.PreviewPlayerActivity";
+    private static final String PLAYER_SERVICE_COMPONENT = PLAYER_PACKAGE + "/" + PLAYER_SERVICE;
+    private static final String EXTRA_BOOTSTRAP_RETURN = "com.tv.player.extra.BOOTSTRAP_RETURN";
+
+    private static final long CHECK_INTERVAL_MS = 1500L;
+    private static final long RETRY_BASE_DELAY_MS = 700L;
+    private static final long RETRY_MAX_DELAY_MS = 8000L;
+    private static final long NO_PLAYING_TIMEOUT_MS = 6000L;
+    private static final long FIRST_FRAME_TIMEOUT_MS = 6500L;
+    private static final long BOOT_WARMUP_TIMEOUT_MS = 4800L;
+    private static final long STALE_FRAME_TIMEOUT_MS = 9000L;
+    private static final long START_COMMAND_DEBOUNCE_MS = 1200L;
+    private static final long RECOVERY_DEBOUNCE_MS = 1800L;
+    private static final long ROOT_CACHE_MS = 60000L;
+    private static final long PLAYBACK_POSITION_STALL_TIMEOUT_MS = 18000L;
 
     private final MainActivity activity;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    // Binder transactions may wait for the remote service's main Looper. Never perform
+    // periodic health reads on the launcher UI thread.
+    private final ExecutorService healthExecutor = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "live-preview-health");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicBoolean healthCheckInFlight = new AtomicBoolean(false);
+
     private FrameLayout container;
     private SurfaceView surfaceView;
     private IPlayerService playerService;
     private IBinder playerBinder;
     private boolean serviceBound;
+    private boolean binding;
+    private boolean retryPending;
+    private boolean rootBootstrapInProgress;
+    private boolean recoveryPending;
     private boolean surfaceReady;
-    private int retryCount;
-    private long lastRefreshAt;
-    private View loadingView;
-    private TextView previewInfoView;
-    private boolean isLoading = false;
-    private boolean pendingResume = false;
-    private boolean destroyed = false;
-    // The preview surface is only allowed to exist on the launcher home page, never over the app grid.
+    private boolean destroyed;
+    private boolean activityInForeground;
     private boolean homePageVisible = true;
-    private boolean binding = false;
-    // 新增：防止并发恢复调用
-    private boolean recoveryPending = false;
-    // 新增：记录上次 forceRecover 调用时间，用于防抖
-    private long lastRecoverAt = 0;
+    private boolean isLoading;
+    private boolean pendingResume;
+    private boolean forceReloadOnNextAttach;
+    private boolean bootWarmupAttempted;
+
+    private int retryCount;
+    private int playbackFailureCount;
+    private long lastRefreshAt;
+    private long lastStartCommandAt;
+    private long lastRecoverAt;
+    private long rootProbeAt;
+    private long lastPlaybackPosition = -1L;
+    private long lastPlaybackProgressAt;
+    private Boolean cachedRootAvailable;
+
+    private View loadingView;
+    private TextView loadingTextView;
+    private TextView previewInfoView;
+
+    // PixelCopy is available from API 24. Once it successfully captures the card, it gives
+    // an additional signal that the Surface actually contains rendered pixels, not merely
+    // that the remote player process reports itself as playing.
+    private Bitmap frameBitmap;
+    private int frameBitmapWidth;
+    private int frameBitmapHeight;
+    private boolean pixelCopyInFlight;
+    private boolean pixelCopyDisabled;
+    private boolean visualEvidenceAvailable;
+    private boolean visualContentSeen;
+    private int successfulPixelCopies;
+    private int failedPixelCopies;
+    private int noDataPixelCopies;
+    private long lastVisualContentAt;
+    private long lastVisualSampleAt;
 
     private final Runnable checkRunnable = new Runnable() {
         @Override public void run() {
-            if (destroyed || !homePageVisible) return;
-            if (surfaceReady && serviceBound) {
-                checkPlaybackHealth();
+            if (destroyed || !activityInForeground || !homePageVisible || !activity.isLivePreviewEnabled()) return;
+            if (surfaceReady) {
+                if (serviceBound && playerService != null) {
+                    checkPlaybackHealth();
+                } else if (!binding && !rootBootstrapInProgress) {
+                    scheduleRetry();
+                }
             }
             if (surfaceReady && !destroyed && homePageVisible) {
                 mainHandler.postDelayed(this, CHECK_INTERVAL_MS);
@@ -77,43 +137,31 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
 
     private final Runnable loadingCheckRunnable = new Runnable() {
         @Override public void run() {
-            if (destroyed || !homePageVisible || !isLoading || !surfaceReady || !serviceBound) {
-                return;
-            }
-            if (playerService == null) {
-                hideLoading();
-                return;
-            }
-            try {
-                if (playerService.isPlaying()) {
-                    hideLoading();
-                    retryCount = 0;
-                } else {
-                    mainHandler.postDelayed(this, LOADING_CHECK_INTERVAL_MS);
-                }
-            } catch (Exception e) {
-                handleServiceLost();
+            if (destroyed || !activityInForeground || !homePageVisible || !isLoading || !surfaceReady) return;
+            checkPlaybackHealth();
+            if (isLoading && !destroyed && activityInForeground && homePageVisible) {
+                mainHandler.postDelayed(this, 1000L);
             }
         }
     };
 
-    // 修复：resumeRetryRunnable 现在会被正确调用（在 onServiceConnected 中 surface 未就绪时 post）
-    private final Runnable resumeRetryRunnable = new Runnable() {
-        @Override public void run() {
-            if (destroyed || !homePageVisible || !pendingResume) return;
-            if (surfaceReady && serviceBound && playerService != null) {
-                refreshPreview();
-                pendingResume = false;
-            } else {
-                mainHandler.postDelayed(this, 500);
-            }
-        }
+    private final Runnable bindingTimeoutRunnable = () -> {
+        if (destroyed || !homePageVisible || !binding || !serviceBound || playerService != null) return;
+        AppLog.w("Live preview service bind timed out; releasing and retrying");
+        releasePlayerConnection(false);
+        scheduleRetry();
     };
 
     private final Runnable retryRunnable = new Runnable() {
         @Override public void run() {
-            if (destroyed || !homePageVisible || !surfaceReady) return;
-            bindServiceAsync();
+            retryPending = false;
+            if (destroyed || !activityInForeground || !homePageVisible
+                    || !activity.isLivePreviewEnabled() || !surfaceReady) return;
+            if (serviceBound && playerService != null) {
+                refreshPreview("retry-existing-service");
+            } else {
+                bootstrapPlayerServiceAndBind("retry");
+            }
         }
     };
 
@@ -121,30 +169,130 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
         this.activity = activity;
     }
 
+    /** Called when the user enables preview or the launcher is first built after boot. */
     public void ensureServiceStarted() {
-        if (destroyed || !homePageVisible) return;
-        if (serviceBound) return;
-        if (surfaceView == null) {
-            bindServiceOnly();
-        } else {
-            bindAndResume();
+        if (destroyed || !activity.isLivePreviewEnabled() || !homePageVisible) return;
+        if (serviceBound && playerService != null) {
+            if (surfaceReady) attachAndPlay(false);
+            return;
+        }
+        bootstrapPlayerServiceAndBind("ensure-service-started");
+    }
+
+    private void bootstrapPlayerServiceAndBind(String reason) {
+        if (destroyed || !homePageVisible || !activity.isLivePreviewEnabled()) return;
+        if (serviceBound && playerService != null) {
+            if (surfaceReady) attachAndPlay(false);
+            return;
+        }
+        if (serviceBound && playerService == null && !binding) {
+            releasePlayerConnection(false);
+        }
+        if (binding || rootBootstrapInProgress) return;
+
+        rootBootstrapInProgress = true;
+        showLoading("正在启动直播播放器...");
+        AppLog.i("Live preview bootstrap requested reason=%s", reason);
+
+        // Do not make the first frame wait for `su` startup or a root permission prompt.
+        // Start/bind through Android immediately, while the worker independently checks
+        // whether the optional privileged start path is available on this device.
+        boolean ordinaryStartAccepted = startPlayerServiceNormally();
+        bindServiceAsync();
+        final boolean normalStartAccepted = ordinaryStartAccepted;
+
+        Thread worker = new Thread(() -> {
+            boolean rootAvailable = false;
+            boolean rootStartSucceeded = false;
+            try {
+                rootAvailable = isRootAvailableCached();
+                if (rootAvailable) {
+                    String startCommand = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                            ? "am start-foreground-service -n " + PLAYER_SERVICE_COMPONENT
+                            : "am startservice -n " + PLAYER_SERVICE_COMPONENT;
+                    RootShell.Result result = RootShell.exec(startCommand, 8000L);
+                    rootStartSucceeded = result.ok();
+                    AppLog.i("Live preview root service start exit=%d output=%s error=%s",
+                            result.code, result.output, result.error);
+                }
+            } catch (Exception rootError) {
+                AppLog.w(rootError, "Live preview root bootstrap failed; falling back to ordinary Android start");
+            }
+
+            final boolean resultRootAvailable = rootAvailable;
+            final boolean resultRootStartSucceeded = rootStartSucceeded;
+            mainHandler.post(() -> {
+                rootBootstrapInProgress = false;
+                if (destroyed || !activityInForeground || !homePageVisible || !activity.isLivePreviewEnabled()) return;
+                if (resultRootAvailable && resultRootStartSucceeded) {
+                    AppLog.i("Live preview service start also confirmed through root");
+                } else if (!normalStartAccepted) {
+                    // Last-resort retry if both the initial ordinary start and root path
+                    // were rejected; bindService(BIND_AUTO_CREATE) remains available.
+                    startPlayerServiceNormally();
+                }
+                if (!serviceBound && !binding) bindServiceAsync();
+            });
+        }, "live-preview-bootstrap");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private boolean isRootAvailableCached() {
+        long now = System.currentTimeMillis();
+        if (cachedRootAvailable != null && now - rootProbeAt < ROOT_CACHE_MS) {
+            return cachedRootAvailable;
+        }
+        boolean available = RootShell.isRootAvailable();
+        cachedRootAvailable = available;
+        rootProbeAt = now;
+        AppLog.i("Live preview root mode=%s", available ? "enabled" : "ordinary");
+        return available;
+    }
+
+    /** Normal Android start path used when root is unavailable or the root command fails. */
+    private boolean startPlayerServiceNormally() {
+        Intent intent = new Intent();
+        intent.setComponent(new ComponentName(PLAYER_PACKAGE, PLAYER_SERVICE));
+        try {
+            ComponentName started;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                started = activity.startForegroundService(intent);
+            } else {
+                started = activity.startService(intent);
+            }
+            AppLog.i("Live preview ordinary service start result=%s", started);
+            return started != null;
+        } catch (Exception error) {
+            // The companion may expose this component as bind-only. bindService below is
+            // still attempted and BIND_AUTO_CREATE can create the service when permitted.
+            AppLog.w(error, "Live preview ordinary startService was rejected; trying bindService");
+            return false;
         }
     }
 
-    private void bindServiceOnly() {
-        if (destroyed || serviceBound || binding) return;
+    private void bindServiceAsync() {
+        if (destroyed || !activityInForeground || !homePageVisible
+                || !activity.isLivePreviewEnabled() || binding || serviceBound) return;
         binding = true;
+        showLoading("正在连接直播播放器...");
         Intent intent = new Intent();
         intent.setComponent(new ComponentName(PLAYER_PACKAGE, PLAYER_SERVICE));
         try {
             serviceBound = activity.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE);
             if (!serviceBound) {
                 binding = false;
+                AppLog.w("Live preview bindService returned false");
                 scheduleRetry();
+            } else {
+                AppLog.i("Live preview bindService accepted");
+                mainHandler.removeCallbacks(bindingTimeoutRunnable);
+                mainHandler.postDelayed(bindingTimeoutRunnable, 12000L);
             }
-        } catch (Exception e) {
+        } catch (Exception error) {
             serviceBound = false;
             binding = false;
+            AppLog.e(error, "Live preview bindService failed");
             scheduleRetry();
         }
     }
@@ -159,6 +307,7 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
         card.setElevation(activity.dp(12));
         card.setPadding(activity.dp(10), activity.dp(10), activity.dp(10), activity.dp(10));
         card.setContentDescription("直播预览");
+
         SurfaceView preview = new SurfaceView(activity);
         preview.setId(R.id.surface_preview);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -168,6 +317,7 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
         preview.setZOrderMediaOverlay(false);
         preview.getHolder().addCallback(this);
         card.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+
         TextView title = new TextView(activity);
         title.setText(R.string.live_preview_title);
         title.setTextColor(Color.WHITE);
@@ -181,6 +331,7 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
         FrameLayout.LayoutParams titleLp = new FrameLayout.LayoutParams(-1, activity.dp(34), Gravity.BOTTOM);
         card.addView(title, titleLp);
         previewInfoView = title;
+
         loadingView = createLoadingView();
         card.addView(loadingView, new FrameLayout.LayoutParams(-1, -1));
         TextView focusBorder = new TextView(activity);
@@ -188,6 +339,7 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
         focusBorder.setClickable(false);
         focusBorder.setFocusable(false);
         card.addView(focusBorder, new FrameLayout.LayoutParams(-1, -1));
+
         card.setOnFocusChangeListener((v, hasFocus) -> FocusEffects.apply(v, hasFocus, 1.07f, activity));
         card.setOnClickListener(v -> openPlayerFullScreen());
         card.setOnLongClickListener(v -> {
@@ -210,6 +362,7 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
             }
             return false;
         });
+
         this.surfaceView = preview;
         updatePreviewInfo();
         startChecking();
@@ -226,8 +379,9 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
         FrameLayout.LayoutParams progressLp = new FrameLayout.LayoutParams(
                 activity.dp(48), activity.dp(48), Gravity.CENTER);
         loading.addView(progressBar, progressLp);
+
         TextView text = new TextView(activity);
-        text.setText("正在加载中...");
+        text.setText("正在启动直播播放器...");
         text.setTextColor(Color.WHITE);
         text.setTextSize(14);
         text.setTypeface(Typeface.DEFAULT_BOLD);
@@ -238,19 +392,27 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
                 Gravity.CENTER_HORIZONTAL | Gravity.TOP);
         textLp.topMargin = activity.dp(64);
         loading.addView(text, textLp);
+        loadingTextView = text;
         loading.setVisibility(View.GONE);
         return loading;
     }
 
+    private void setLoadingText(String text) {
+        if (loadingTextView != null) loadingTextView.setText(text);
+    }
+
     private void showLoading() {
+        showLoading("正在加载直播画面...");
+    }
+
+    private void showLoading(String message) {
+        if (loadingTextView != null) loadingTextView.setText(message);
         if (loadingView != null && !isLoading) {
             isLoading = true;
             loadingView.setVisibility(View.VISIBLE);
-            if (loadingView.getParent() != null) {
-                loadingView.bringToFront();
-            }
+            loadingView.bringToFront();
             mainHandler.removeCallbacks(loadingCheckRunnable);
-            mainHandler.postDelayed(loadingCheckRunnable, LOADING_CHECK_INTERVAL_MS);
+            mainHandler.postDelayed(loadingCheckRunnable, 1000L);
         }
     }
 
@@ -264,7 +426,9 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
 
     private void startChecking() {
         stopChecking();
-        mainHandler.postDelayed(checkRunnable, CHECK_INTERVAL_MS);
+        if (surfaceReady && homePageVisible && !destroyed) {
+            mainHandler.post(checkRunnable);
+        }
     }
 
     private void stopChecking() {
@@ -272,37 +436,336 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
     }
 
     private void checkPlaybackHealth() {
-        if (destroyed || !homePageVisible || playerService == null || !serviceBound || !surfaceReady) return;
+        if (destroyed || !activityInForeground || !homePageVisible
+                || !activity.isLivePreviewEnabled() || !surfaceReady) return;
+        if (!serviceBound || playerService == null) {
+            if (!binding && !rootBootstrapInProgress) scheduleRetry();
+            return;
+        }
+        if (!healthCheckInFlight.compareAndSet(false, true)) return;
+
+        final IPlayerService serviceSnapshot = playerService;
+        final long startedAtSnapshot = lastRefreshAt;
         try {
-            Bundle previewInfo = playerService.getPreviewInfo();
-            updatePreviewInfo(previewInfo);
-            int previewState = previewInfo != null ? previewInfo.getInt("state", 0) : 0;
-            if (previewState == 4 && System.currentTimeMillis() - lastRefreshAt < LOADING_RECOVERY_TIMEOUT_MS) {
+            healthExecutor.execute(() -> {
+                Bundle info = null;
+                boolean playing = false;
+                long playbackPosition = -1L;
+                Exception queryFailure = null;
+                try {
+                    info = serviceSnapshot.getPreviewInfo();
+                    if (info != null && info.containsKey("is_playing")) {
+                        playing = info.getBoolean("is_playing", false);
+                        playbackPosition = info.getLong("position", -1L);
+                    } else {
+                        // Compatibility with older companion builds whose metadata API
+                        // predates the atomic playback snapshot fields.
+                        playing = serviceSnapshot.isPlaying();
+                        playbackPosition = serviceSnapshot.getCurrentPosition();
+                    }
+                } catch (Exception error) {
+                    queryFailure = error;
+                }
+                final Bundle resultInfo = info;
+                final boolean resultPlaying = playing;
+                final long resultPosition = playbackPosition;
+                final Exception resultFailure = queryFailure;
+                mainHandler.post(() -> {
+                    healthCheckInFlight.set(false);
+                    if (destroyed || !activityInForeground || !homePageVisible
+                            || !activity.isLivePreviewEnabled() || !surfaceReady
+                            || serviceSnapshot != playerService) return;
+                    if (resultFailure != null) {
+                        AppLog.e(resultFailure, "Live preview AIDL health query failed");
+                        handleServiceLost();
+                        return;
+                    }
+                    applyPlaybackHealth(resultInfo, resultPlaying, resultPosition, startedAtSnapshot);
+                });
+            });
+        } catch (Exception rejected) {
+            healthCheckInFlight.set(false);
+            AppLog.w(rejected, "Live preview health executor rejected a check");
+        }
+    }
+
+    private void applyPlaybackHealth(Bundle info, boolean playing, long playbackPosition, long startedAt) {
+        long now = System.currentTimeMillis();
+        if (info != null) updatePreviewInfo(info);
+        int previewState = info != null ? info.getInt("state", 0) : 0;
+        if (playbackPosition > 0L) {
+            if (lastPlaybackPosition < 0L || playbackPosition != lastPlaybackPosition) {
+                lastPlaybackPosition = playbackPosition;
+                lastPlaybackProgressAt = now;
+            } else if (playing && now - lastPlaybackProgressAt >= PLAYBACK_POSITION_STALL_TIMEOUT_MS) {
+                recoverPlayback("player playback position stopped advancing", true);
                 return;
             }
-            boolean playing = playerService.isPlaying();
-            if (playing) {
-                hideLoading();
-                retryCount = 0;
-            } else if (System.currentTimeMillis() - lastRefreshAt >= REFRESH_COOLDOWN_MS) {
-                refreshPreview();
+        } else {
+            // Live streams and some older player builds legitimately report position 0.
+            lastPlaybackPosition = -1L;
+            lastPlaybackProgressAt = now;
+        }
+
+        requestVisualSample();
+        boolean companionStillLoading = previewState == 4;
+        long sinceStart = startedAt > 0L ? now - startedAt : Long.MAX_VALUE;
+        boolean surfaceConfirmedBlank = noDataPixelCopies >= 2
+                || (successfulPixelCopies >= 2 && !visualContentSeen);
+        if (!visualContentSeen && sinceStart >= BOOT_WARMUP_TIMEOUT_MS
+                && (surfaceConfirmedBlank || !playing || companionStillLoading)) {
+            maybeLaunchBootWarmup();
+        }
+
+        if (visualEvidenceAvailable) {
+            if (visualContentSeen && now - lastVisualContentAt <= STALE_FRAME_TIMEOUT_MS) {
+                if (playing && !companionStillLoading) {
+                    markPlaybackHealthy("player+surface");
+                    return;
+                }
+            } else if (!visualContentSeen && sinceStart >= FIRST_FRAME_TIMEOUT_MS) {
+                recoverPlayback("Surface has no visible video pixels", true);
+                return;
+            } else if (visualContentSeen && now - lastVisualContentAt > STALE_FRAME_TIMEOUT_MS) {
+                recoverPlayback("preview Surface frame became stale", true);
+                return;
             }
-        } catch (Exception e) {
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !pixelCopyDisabled) {
+            if (visualContentSeen && playing && !companionStillLoading) {
+                markPlaybackHealthy("player+first-visible-sample");
+                return;
+            }
+            if (sinceStart >= FIRST_FRAME_TIMEOUT_MS
+                    && successfulPixelCopies > 0 && !visualContentSeen) {
+                recoverPlayback("PixelCopy captured no visible video content", true);
+                return;
+            }
+            if (playing && !companionStillLoading && sinceStart >= FIRST_FRAME_TIMEOUT_MS
+                    && successfulPixelCopies == 0 && noDataPixelCopies == 0
+                    && failedPixelCopies < 4) {
+                return;
+            }
+        } else if (playing && !companionStillLoading) {
+            markPlaybackHealthy("player-status");
+            return;
+        }
+
+        if ((!playing || companionStillLoading) && sinceStart >= NO_PLAYING_TIMEOUT_MS) {
+            playbackFailureCount++;
+            if (playbackFailureCount == 1) {
+                AppLog.w("Live preview did not enter playing state; issuing another startPreview");
+                setLoadingText("直播尚未出画面，正在重新加载...");
+                refreshPreview("playback-timeout-refresh");
+            } else {
+                recoverPlayback("player not playing after repeated startPreview", true);
+            }
+        }
+    }
+
+    /**
+     * On a real boot only, briefly open Lemon TV's dedicated preview Activity after a
+     * confirmed blank Surface, then let that Activity return to this launcher. Root is
+     * used when available; otherwise the visible launcher starts the same exported Activity.
+     */
+    private void maybeLaunchBootWarmup() {
+        if (bootWarmupAttempted || destroyed || !activityInForeground || !homePageVisible
+                || !activity.isLivePreviewEnabled()) return;
+        Intent launchIntent = activity.getIntent();
+        if (launchIntent == null || !launchIntent.getBooleanExtra(BootReceiver.EXTRA_BOOT_ENTRY, false)) return;
+        bootWarmupAttempted = true;
+        AppLog.w("Live preview boot warm-up: confirmed blank Surface; launching companion preview once");
+        setLoadingText("直播画面尚未加载，正在唤起 Lemon TV...");
+        showLoading();
+
+        Intent warmupIntent = new Intent();
+        warmupIntent.setComponent(new ComponentName(PLAYER_PACKAGE, PLAYER_BOOTSTRAP_ACTIVITY));
+        warmupIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        warmupIntent.putExtra(EXTRA_BOOTSTRAP_RETURN, true);
+
+        Thread worker = new Thread(() -> {
+            boolean launchedWithRoot = false;
+            try {
+                if (isRootAvailableCached()) {
+                    String command = "am start -n " + PLAYER_PACKAGE + "/" + PLAYER_BOOTSTRAP_ACTIVITY
+                            + " --ez " + EXTRA_BOOTSTRAP_RETURN + " true";
+                    RootShell.Result result = RootShell.exec(command, 8000L);
+                    launchedWithRoot = result.ok();
+                    AppLog.i("Live preview boot warm-up root launch exit=%d output=%s error=%s",
+                            result.code, result.output, result.error);
+                }
+            } catch (Exception error) {
+                AppLog.w(error, "Live preview boot warm-up root launch failed; falling back to Activity launch");
+            }
+            if (!launchedWithRoot) {
+                mainHandler.post(() -> {
+                    if (destroyed || !activityInForeground || !homePageVisible) return;
+                    try {
+                        activity.startActivity(warmupIntent);
+                    } catch (Exception error) {
+                        AppLog.w(error, "Live preview boot warm-up Activity launch failed");
+                    }
+                });
+            }
+        }, "live-preview-boot-warmup");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void markPlaybackHealthy(String source) {
+        playbackFailureCount = 0;
+        retryCount = 0;
+        AppLog.d("Live preview healthy source=%s", source);
+        hideLoading();
+    }
+
+    private void requestVisualSample() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || pixelCopyDisabled
+                || surfaceView == null || !surfaceReady) return;
+        long now = System.currentTimeMillis();
+        if (pixelCopyInFlight) {
+            if (now - lastVisualSampleAt > 5000L) {
+                // A missing PixelCopy callback must not block all future health checks.
+                // Treat the capture API as unavailable and use the companion status fallback.
+                pixelCopyInFlight = false;
+                pixelCopyDisabled = true;
+                AppLog.w("Live preview PixelCopy callback timed out; using player status fallback");
+            } else {
+                return;
+            }
+        }
+        if (now - lastVisualSampleAt < 1800L) return;
+
+        int width = surfaceView.getWidth();
+        int height = surfaceView.getHeight();
+        if (width <= 0 || height <= 0) return;
+        lastVisualSampleAt = now;
+
+        try {
+            if (frameBitmap == null || frameBitmapWidth != width || frameBitmapHeight != height) {
+                if (frameBitmap != null) frameBitmap.recycle();
+                frameBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                frameBitmapWidth = width;
+                frameBitmapHeight = height;
+            }
+            final Bitmap captureBitmap = frameBitmap;
+            pixelCopyInFlight = true;
+            PixelCopyCompat.request(surfaceView, captureBitmap, result -> {
+                pixelCopyInFlight = false;
+                if (destroyed || !homePageVisible) return;
+                if (result != PixelCopyCompat.SUCCESS) {
+                    if (result == PixelCopyCompat.ERROR_SOURCE_NO_DATA) {
+                        // Android reports SOURCE_NO_DATA while the Surface has not received
+                        // a video frame yet. This is useful evidence of the exact blank-frame
+                        // condition being monitored, so do not disable visual checking.
+                        noDataPixelCopies++;
+                        if (noDataPixelCopies >= 2) visualEvidenceAvailable = true;
+                        AppLog.w("Live preview Surface has no video frame yet (PixelCopy no-data count=%d)",
+                                noDataPixelCopies);
+                    } else {
+                        failedPixelCopies++;
+                        if (failedPixelCopies >= 4 && successfulPixelCopies == 0
+                                && noDataPixelCopies == 0) {
+                            pixelCopyDisabled = true;
+                            AppLog.w("Live preview PixelCopy unavailable result=%d; falling back to player status", result);
+                        }
+                    }
+                    return;
+                }
+
+                successfulPixelCopies++;
+                if (successfulPixelCopies >= 2) visualEvidenceAvailable = true;
+                if (containsVisiblePixels(captureBitmap)) {
+                    visualContentSeen = true;
+                    lastVisualContentAt = System.currentTimeMillis();
+                }
+            }, mainHandler);
+        } catch (Exception error) {
+            pixelCopyInFlight = false;
+            failedPixelCopies++;
+            if (failedPixelCopies >= 4 && successfulPixelCopies == 0) {
+                pixelCopyDisabled = true;
+            }
+            AppLog.w(error, "Live preview visual frame sampling failed");
+        }
+    }
+
+    private boolean containsVisiblePixels(Bitmap bitmap) {
+        if (bitmap == null || bitmap.isRecycled()) return false;
+        int width = bitmap.getWidth();
+        int height = bitmap.getHeight();
+        if (width < 2 || height < 2) return false;
+
+        int visible = 0;
+        int sampled = 0;
+        // Sample the middle 80% of the video area; card labels and edge decoration are
+        // separate sibling views and therefore do not count as video content.
+        for (int row = 1; row <= 5; row++) {
+            int y = (height * row) / 6;
+            for (int col = 1; col <= 5; col++) {
+                int x = (width * col) / 6;
+                int pixel = bitmap.getPixel(x, y);
+                int luminance = (Color.red(pixel) * 299 + Color.green(pixel) * 587
+                        + Color.blue(pixel) * 114) / 1000;
+                sampled++;
+                if (luminance > 22) visible++;
+            }
+        }
+        return sampled > 0 && visible >= 2;
+    }
+
+    private void refreshPreview(String reason) {
+        if (destroyed || !homePageVisible || !activity.isLivePreviewEnabled()
+                || playerService == null || !serviceBound || !surfaceReady || surfaceView == null) return;
+        Surface surface = surfaceView.getHolder().getSurface();
+        if (surface == null || !surface.isValid()) return;
+
+        showLoading("正在加载直播画面...");
+        lastRefreshAt = System.currentTimeMillis();
+        lastStartCommandAt = lastRefreshAt;
+        resetVisualEvidence();
+        AppLog.i("Live preview setSurface + startPreview reason=%s", reason);
+        try {
+            playerService.setSurface(surface);
+            playerService.startPreview(null);
+            pendingResume = false;
+            startChecking();
+        } catch (Exception error) {
+            AppLog.e(error, "Live preview startPreview failed reason=%s", reason);
             handleServiceLost();
         }
     }
 
+    private void resetVisualEvidence() {
+        visualEvidenceAvailable = false;
+        visualContentSeen = false;
+        successfulPixelCopies = 0;
+        failedPixelCopies = 0;
+        noDataPixelCopies = 0;
+        lastVisualContentAt = 0L;
+        lastVisualSampleAt = 0L;
+        lastPlaybackPosition = -1L;
+        lastPlaybackProgressAt = System.currentTimeMillis();
+    }
+
+    private void recoverPlayback(String reason, boolean rebindService) {
+        if (destroyed || !homePageVisible || !activity.isLivePreviewEnabled() || !surfaceReady) return;
+        long now = System.currentTimeMillis();
+        if (recoveryPending || now - lastRecoverAt < RECOVERY_DEBOUNCE_MS) return;
+        lastRecoverAt = now;
+        setLoadingText("直播画面异常，正在自动恢复...");
+        showLoading();
+        AppLog.w("Live preview recovery requested rebind=%s reason=%s", rebindService, reason);
+        if (rebindService) {
+            forceRecover(true);
+        } else {
+            refreshPreview("health-recovery:" + reason);
+        }
+    }
+
     private void updatePreviewInfo() {
-        if (previewInfoView == null) return;
-        if (playerService == null || !serviceBound) {
-            setPreviewTitle(null);
-            return;
-        }
-        try {
-            updatePreviewInfo(playerService.getPreviewInfo());
-        } catch (Exception ignored) {
-            // Older Lemon TV builds may not implement getPreviewInfo(); video playback still works.
-        }
+        // Metadata is refreshed as part of the asynchronous health snapshot. Do not make
+        // a synchronous Binder call from the launcher main thread here.
+        if (playerService == null || !serviceBound) setPreviewTitle(null);
     }
 
     private void updatePreviewInfo(Bundle info) {
@@ -312,12 +775,9 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
             return;
         }
         try {
-            // Only show the preview label and the channel currently being played.
-            // Source name, group/category, channel index/count and error details stay hidden.
             String channel = info.getString("channel_name", "");
             setPreviewTitle(channel);
         } catch (Exception ignored) {
-            // Malformed or incomplete metadata must not interrupt video playback.
             setPreviewTitle(null);
         }
     }
@@ -332,56 +792,16 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
         }
     }
 
-    private void refreshPreview() {
-        if (destroyed || !homePageVisible || playerService == null || !serviceBound || !surfaceReady) return;
-        Surface surface = surfaceView.getHolder().getSurface();
-        if (surface == null) return;
-        showLoading();
-        lastRefreshAt = System.currentTimeMillis();
-        try {
-            playerService.setSurface(surface);
-            playerService.startPreview(null);
-            retryCount = 0;
-        } catch (Exception e) {
-            handleServiceLost();
-        }
-    }
-
-    /**
-     * Suspend the independent SurfaceView while the launcher shows its app-list page.
-     * SurfaceView can retain a separate compositor layer after its parent starts a page
-     * transition, so hiding the parent alone is not sufficient on some TV firmware.
-     */
     public void setHomePageVisible(boolean visible) {
         if (destroyed || homePageVisible == visible) return;
         homePageVisible = visible;
         if (!visible) {
             stopChecking();
-            mainHandler.removeCallbacks(retryRunnable);
-            mainHandler.removeCallbacks(resumeRetryRunnable);
+            cancelRetry();
             mainHandler.removeCallbacks(loadingCheckRunnable);
             pendingResume = false;
             hideLoading();
-            if (playerService != null) {
-                try {
-                    playerService.setSurface(null);
-                    playerService.pausePreview();
-                    playerService.unregisterCallback(playerCallback);
-                } catch (Exception e) {
-                    // The page is hidden regardless; a dead preview process must not be retried.
-                }
-            }
-            unlinkDeath();
-            if (serviceBound) {
-                try { activity.unbindService(serviceConnection); } catch (Exception ignored) {}
-            }
-            serviceBound = false;
-            playerService = null;
-            playerBinder = null;
-            binding = false;
-            recoveryPending = false;
-            // GONE destroys the SurfaceView surface on Android TV builds that otherwise
-            // leave the final decoded frame visible above the app grid.
+            releasePlayerConnection(true);
             if (surfaceView != null) surfaceView.setVisibility(View.GONE);
             surfaceReady = false;
             return;
@@ -394,8 +814,9 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
                 Surface surface = surfaceView.getHolder().getSurface();
                 if (surface != null && surface.isValid()) {
                     surfaceReady = true;
-                    if (serviceBound && playerService != null) attachAndPlay();
-                    else bindServiceAsync();
+                    lastStartCommandAt = 0L;
+                    if (serviceBound && playerService != null) attachAndPlay(true);
+                    else bootstrapPlayerServiceAndBind("home-page-visible");
                     startChecking();
                 }
             });
@@ -405,80 +826,121 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
     public void detachView() {
         stopChecking();
         hideLoading();
-        mainHandler.removeCallbacks(retryRunnable);
+        cancelRetry();
         mainHandler.removeCallbacks(loadingCheckRunnable);
-        mainHandler.removeCallbacks(resumeRetryRunnable);
-        pendingResume = false;
-        if (playerService != null) {
-            try {
-                playerService.setSurface(null);
-                playerService.pausePreview();
-                playerService.unregisterCallback(playerCallback);
-            } catch (Exception ignored) {
-            }
+        releasePlayerConnection(true);
+
+        if (surfaceView != null) {
+            try { surfaceView.getHolder().removeCallback(this); } catch (Exception ignored) {}
         }
-        unlinkDeath();
-        if (serviceBound) {
-            try { activity.unbindService(serviceConnection); } catch (Exception ignored) {}
+        if (frameBitmap != null) {
+            frameBitmap.recycle();
+            frameBitmap = null;
         }
-        serviceBound = false;
-        playerService = null;
-        playerBinder = null;
-        surfaceReady = false;
+        frameBitmapWidth = 0;
+        frameBitmapHeight = 0;
+        pixelCopyInFlight = false;
         container = null;
         surfaceView = null;
         loadingView = null;
+        loadingTextView = null;
         previewInfoView = null;
         isLoading = false;
         retryCount = 0;
-        binding = false;
+        playbackFailureCount = 0;
+        rootBootstrapInProgress = false;
         recoveryPending = false;
         homePageVisible = true;
+        resetVisualEvidence();
     }
 
-    /**
-     * 修复：onStart 总是调用 forceRecover，不再有条件判断。
-     * 原因：即使 serviceBound 为 true，服务也可能已在后台被系统杀死。
-     */
     public void onStart() {
-        if (destroyed || !homePageVisible) return;
-        forceRecover();
+        activityInForeground = true;
+        if (destroyed || !homePageVisible || !activity.isLivePreviewEnabled()) return;
+        ensurePlaybackAfterForeground("activity-onStart");
     }
 
-    /**
-     * 修复：onResume 只负责恢复检查循环，不再调用 forceRecover。
-     * 原因：onStart 已经完成了恢复，onResume 只需确保检查循环在运行。
-     */
     public void onResume() {
-        if (destroyed || !homePageVisible) return;
+        activityInForeground = true;
+        if (destroyed || !homePageVisible || !activity.isLivePreviewEnabled()) return;
+        ensurePlaybackAfterForeground("activity-onResume");
         startChecking();
     }
 
-    /**
-     * 修复：onPause 只暂停播放器，不解绑服务（保持绑定以支持快速恢复）。
-     */
-    public void onPause() {
-        stopChecking();
-        hideLoading();
-        pendingResume = false;
-        mainHandler.removeCallbacks(resumeRetryRunnable);
-        if (playerService != null) {
-            try { playerService.pausePreview(); } catch (Exception e) { handleServiceLost(); }
+    private void ensurePlaybackAfterForeground(String reason) {
+        if (surfaceView == null) return;
+        Surface surface = surfaceView.getHolder().getSurface();
+        if (surface != null && surface.isValid()) surfaceReady = true;
+        if (!surfaceReady) return;
+
+        if (serviceBound && playerService != null) {
+            if (System.currentTimeMillis() - lastStartCommandAt >= START_COMMAND_DEBOUNCE_MS) {
+                attachAndPlay(false);
+            }
+        } else if (!binding && !rootBootstrapInProgress) {
+            AppLog.i("Live preview foreground recovery reason=%s", reason);
+            bootstrapPlayerServiceAndBind(reason);
         }
     }
 
-    /**
-     * 新增：onStop 调用 forceRecover 来解绑服务。
-     * 原因：当应用完全进入后台时，应释放服务绑定，确保回来时能干净地重新绑定。
-     */
+    public void onPause() {
+        activityInForeground = false;
+        stopChecking();
+        mainHandler.removeCallbacks(loadingCheckRunnable);
+        pendingResume = false;
+        lastStartCommandAt = 0L;
+        if (playerService != null) {
+            try {
+                playerService.pausePreview();
+            } catch (Exception error) {
+                AppLog.w(error, "Live preview pause failed during onPause");
+            }
+        }
+    }
+
     public void onStop() {
+        activityInForeground = false;
         if (destroyed || !homePageVisible) return;
-        forceRecover();
+        stopChecking();
+        mainHandler.removeCallbacks(loadingCheckRunnable);
+        pendingResume = false;
+        // Do not immediately rebind from onStop. The old behavior restarted the companion
+        // while the launcher was in the background, which competed with foreground apps.
+        releasePlayerConnection(true);
+        lastStartCommandAt = 0L;
     }
 
     public void onDestroy() {
         destroyed = true;
         detachView();
+        healthExecutor.shutdownNow();
+    }
+
+    public void onMemoryCleanFinished() {
+        if (destroyed || !activityInForeground || !activity.isLivePreviewEnabled()) return;
+        mainHandler.post(() -> {
+            if (destroyed || !activityInForeground || !homePageVisible || container == null || surfaceView == null
+                    || surfaceView.getParent() != container || !container.isAttachedToWindow()
+                    || !surfaceReady) {
+                return;
+            }
+            Surface surface = surfaceView.getHolder().getSurface();
+            if (surface == null || !surface.isValid()) {
+                surfaceReady = false;
+                return;
+            }
+            cancelRetry();
+            mainHandler.removeCallbacks(loadingCheckRunnable);
+            pendingResume = false;
+            AppLog.i("Live preview: restart requested after memory cleanup");
+            if (serviceBound && playerService != null) {
+                playbackFailureCount = 0;
+                refreshPreview("memory-clean-finished");
+            } else {
+                forceRecover(true);
+            }
+            startChecking();
+        });
     }
 
     public void openPreviewSettings() {
@@ -489,29 +951,20 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
         openPlayerFullScreen();
     }
 
-    /**
-     * 修复：onWindowFocusChanged 使用防抖，避免与 onResume 的 forceRecover 重复。
-     * 只在服务确实未绑定时才恢复。
-     */
     public void onWindowFocusChanged() {
-        if (destroyed || !homePageVisible) return;
-        if (!serviceBound || playerService == null) {
-            forceRecover();
-        }
+        if (destroyed || !activityInForeground || !homePageVisible || !activity.isLivePreviewEnabled()) return;
+        ensurePlaybackAfterForeground("window-focus");
+        if (surfaceReady && serviceBound && playerService != null) checkPlaybackHealth();
     }
 
     private void triggerAutoPlay() {
-        if (destroyed) return;
-        if (playerService != null) {
-            try {
-                showLoading();
-                playerService.startPreview(null);
-                activity.toast("正在自动加载直播频道");
-            } catch (Exception e) {
-                handleServiceLost();
-            }
+        if (destroyed || !activity.isLivePreviewEnabled()) return;
+        if (playerService != null && serviceBound && surfaceReady) {
+            playbackFailureCount = 0;
+            refreshPreview("manual-preview-restart");
+            activity.toast("正在重新加载直播频道");
         } else {
-            forceRecover();
+            forceRecover(true);
         }
     }
 
@@ -519,130 +972,152 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
         try {
             Intent intent = activity.getPackageManager().getLaunchIntentForPackage(PLAYER_PACKAGE);
             if (intent == null) {
-                // Fallback to the real exported Leanback entry point used by current Lemon TV.
                 intent = new Intent();
                 intent.setComponent(new ComponentName(PLAYER_PACKAGE, PLAYER_MAIN_ACTIVITY));
             }
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             activity.startActivity(intent);
-        } catch (Exception e) {
+        } catch (Exception error) {
             activity.toast("无法启动 Lemon TV，请确认已安装或检查应用版本");
+            AppLog.e(error, "Unable to launch Lemon TV full-screen activity");
         }
     }
 
-    /**
-     * 修复：强制恢复 - 添加防抖和并发控制。
-     * 1. 使用 recoveryPending 标志防止并发调用
-     * 2. 使用 lastRecoverAt 时间戳防止短时间内重复调用
-     */
-    private void forceRecover() {
-        if (destroyed || !homePageVisible || surfaceView == null) return;
-        // 防抖：两次恢复之间至少间隔 RECOVERY_DEBOUNCE_MS
+    private void attachAndPlay(boolean force) {
+        if (destroyed || !homePageVisible || !activity.isLivePreviewEnabled()
+                || playerService == null || surfaceView == null || !surfaceReady) return;
         long now = System.currentTimeMillis();
-        if (now - lastRecoverAt < RECOVERY_DEBOUNCE_MS) return;
-        // 防止并发
-        if (recoveryPending) return;
-
-        recoveryPending = true;
-        lastRecoverAt = now;
-
-        stopChecking();
-        mainHandler.removeCallbacks(retryRunnable);
-        mainHandler.removeCallbacks(resumeRetryRunnable);
-        mainHandler.removeCallbacks(loadingCheckRunnable);
-
-        // 解绑现有服务
-        if (serviceBound) {
-            try { activity.unbindService(serviceConnection); } catch (Exception ignored) {}
-        }
-        serviceBound = false;
-        playerService = null;
-        playerBinder = null;
-        retryCount = 0;
-        binding = false;
-        pendingResume = true;
-
-        // 重新绑定服务
-        bindServiceAsync();
-    }
-
-    private void bindServiceAsync() {
-        if (destroyed || !homePageVisible || surfaceView == null || binding) return;
-        binding = true;
-        showLoading();
-        Intent intent = new Intent();
-        intent.setComponent(new ComponentName(PLAYER_PACKAGE, PLAYER_SERVICE));
-        try {
-            serviceBound = activity.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE);
-            if (!serviceBound) {
-                binding = false;
-                scheduleRetry();
-            }
-        } catch (Exception e) {
-            serviceBound = false;
-            binding = false;
-            scheduleRetry();
-        }
-    }
-
-    private void bindAndResume() {
-        if (destroyed || !homePageVisible || surfaceView == null) return;
-        if (!serviceBound || playerService == null) {
-            serviceBound = false;
-            playerService = null;
-            playerBinder = null;
-            binding = false;
-            bindServiceAsync();
+        if (!force && now - lastStartCommandAt < START_COMMAND_DEBOUNCE_MS) return;
+        if (forceReloadOnNextAttach) {
+            forceReloadOnNextAttach = false;
+            refreshPreview("recovery-after-surface-attach");
             return;
         }
-        attachAndPlay();
-    }
 
-    private void attachAndPlay() {
-        if (destroyed || !homePageVisible || playerService == null || surfaceView == null || !surfaceReady) return;
         Surface surface = surfaceView.getHolder().getSurface();
-        if (surface == null) return;
-        showLoading();
+        if (surface == null || !surface.isValid()) return;
+        showLoading("正在连接直播画面...");
+        lastRefreshAt = now;
+        lastStartCommandAt = now;
+        resetVisualEvidence();
         try {
+            // Surface recreation is not a channel change. Keep the same ExoPlayer and
+            // HTTP/HLS session alive, only switch its output and resume if it was paused.
             playerService.setSurface(surface);
-            playerService.startPreview(null);
-            retryCount = 0;
+            playerService.resumePreview();
             pendingResume = false;
-        } catch (Exception e) {
+            startChecking();
+        } catch (Exception error) {
+            AppLog.e(error, "Live preview Surface re-attach failed");
             handleServiceLost();
         }
     }
 
+    private void forceRecover() {
+        forceRecover(false);
+    }
+
+    private void forceRecover(boolean bypassDebounce) {
+        if (destroyed || !homePageVisible || !activity.isLivePreviewEnabled()) return;
+        if (surfaceView == null || !surfaceReady) {
+            ensureServiceStarted();
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (!bypassDebounce && now - lastRecoverAt < RECOVERY_DEBOUNCE_MS) return;
+        if (recoveryPending || rootBootstrapInProgress) return;
+
+        recoveryPending = true;
+        lastRecoverAt = now;
+        setLoadingText("直播播放器连接中断，正在重启...");
+        showLoading();
+        stopChecking();
+        cancelRetry();
+        mainHandler.removeCallbacks(loadingCheckRunnable);
+        mainHandler.removeCallbacks(bindingTimeoutRunnable);
+
+        releasePlayerConnection(true);
+        retryCount = Math.max(0, retryCount - 1);
+        playbackFailureCount = 0;
+        resetVisualEvidence();
+        pendingResume = true;
+        forceReloadOnNextAttach = true;
+        rootBootstrapInProgress = false;
+        bootstrapPlayerServiceAndBind("force-recover");
+        startChecking();
+    }
+
+    private void releasePlayerConnection(boolean pause) {
+        cancelRetry();
+        mainHandler.removeCallbacks(bindingTimeoutRunnable);
+        if (playerService != null) {
+            try { playerService.setSurface(null); } catch (Exception ignored) {}
+            if (pause) {
+                try { playerService.pausePreview(); } catch (Exception ignored) {}
+            }
+            try { playerService.unregisterCallback(playerCallback); } catch (Exception ignored) {}
+        }
+        unlinkDeath();
+        if (serviceBound || binding) {
+            try { activity.unbindService(serviceConnection); } catch (Exception ignored) {}
+        }
+        serviceBound = false;
+        binding = false;
+        playerService = null;
+        playerBinder = null;
+    }
+
     private final android.content.ServiceConnection serviceConnection = new android.content.ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder service) {
-            if (destroyed || !homePageVisible) {
+            if (destroyed || !activityInForeground || !homePageVisible || !activity.isLivePreviewEnabled()) {
                 try { activity.unbindService(this); } catch (Exception ignored) {}
                 serviceBound = false;
                 binding = false;
+                recoveryPending = false;
                 return;
             }
+            mainHandler.removeCallbacks(bindingTimeoutRunnable);
             binding = false;
-            recoveryPending = false; // 恢复完成，清除标志
+            recoveryPending = false;
             playerBinder = service;
             playerService = IPlayerService.Stub.asInterface(service);
-            serviceBound = true;
+            serviceBound = playerService != null;
+            if (playerService == null) {
+                AppLog.e("Live preview service returned an invalid AIDL binder component=%s", name);
+                releasePlayerConnection(false);
+                scheduleRetry();
+                return;
+            }
+            AppLog.i("Live preview AIDL service connected component=%s", name);
             updatePreviewInfo();
-            retryCount = 0;
             try {
                 service.linkToDeath(deathRecipient, 0);
                 playerService.registerCallback(playerCallback);
-            } catch (Exception ignored) {}
-            // 只要surface准备好了就立即尝试播放
+            } catch (Exception error) {
+                AppLog.w(error, "Live preview callback registration failed");
+            }
             if (surfaceReady) {
-                attachAndPlay();
+                pendingResume = false;
+                attachAndPlay(true);
             } else {
-                // 修复：surface 尚未准备好时，设置 pendingResume 并启动重试
                 pendingResume = true;
-                mainHandler.postDelayed(resumeRetryRunnable, 300);
+                showLoading("播放器已连接，等待预览窗口...");
             }
         }
-        @Override public void onServiceDisconnected(ComponentName name) { handleServiceLost(); }
-        @Override public void onNullBinding(ComponentName name) { handleServiceLost(); }
+
+        @Override public void onServiceDisconnected(ComponentName name) {
+            handleServiceLost();
+        }
+
+        @Override public void onNullBinding(ComponentName name) {
+            AppLog.w("Live preview service returned null binding component=%s", name);
+            handleServiceLost();
+        }
+
+        @Override public void onBindingDied(ComponentName name) {
+            AppLog.w("Live preview service binding died component=%s", name);
+            handleServiceLost();
+        }
     };
 
     private final IBinder.DeathRecipient deathRecipient = this::handleServiceLost;
@@ -655,74 +1130,124 @@ public final class PreviewCardController implements SurfaceHolder.Callback {
     }
 
     private void handleServiceLost() {
-        activity.runOnUiThread(() -> {
-            if (destroyed) return;
-            recoveryPending = false; // 清除恢复标志
-            unlinkDeath();
-            playerService = null;
-            serviceBound = false;
-            binding = false;
-            hideLoading();
+        mainHandler.post(() -> {
+            if (destroyed || !homePageVisible || !activity.isLivePreviewEnabled()) return;
+            AppLog.w("Live preview service lost; scheduling immediate reconnect");
+            recoveryPending = false;
+            releasePlayerConnection(false);
+            setLoadingText("直播播放器已断开，正在重新连接...");
+            showLoading();
             scheduleRetry();
         });
     }
 
-    private void scheduleRetry() {
-        if (destroyed || !homePageVisible || !surfaceReady || retryCount >= RETRY_LIMIT) return;
-        retryCount++;
-        long delay = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * retryCount);
+    private void cancelRetry() {
         mainHandler.removeCallbacks(retryRunnable);
-        mainHandler.postDelayed(retryRunnable, delay);
+        retryPending = false;
+    }
+
+    private void scheduleRetry() {
+        if (destroyed || !activityInForeground || !homePageVisible
+                || !activity.isLivePreviewEnabled() || !surfaceReady
+                || retryPending || binding || rootBootstrapInProgress) return;
+        retryCount = Math.min(retryCount + 1, 20);
+        long delay = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * retryCount);
+        setLoadingText("直播播放器连接失败，正在重试...");
         showLoading();
+        retryPending = true;
+        mainHandler.postDelayed(retryRunnable, delay);
+        AppLog.w("Live preview retry scheduled count=%d delayMs=%d", retryCount, delay);
     }
 
     private final IPlayerCallback.Stub playerCallback = new IPlayerCallback.Stub() {
         @Override public void onPlayError(int errorCode, String errorMsg) {
-            activity.runOnUiThread(() -> {
-                if (destroyed || !homePageVisible || !surfaceReady) return;
-                hideLoading();
-                updatePreviewInfo();
-                refreshPreview();
+            mainHandler.post(() -> {
+                if (destroyed || !activityInForeground || !homePageVisible
+                        || !activity.isLivePreviewEnabled() || !surfaceReady) return;
+                AppLog.e("Live preview player error code=%d message=%s", errorCode, errorMsg);
+                setLoadingText("直播播放异常，正在恢复...");
+                showLoading();
+                playbackFailureCount++;
+                recoverPlayback("player callback error " + errorCode, true);
             });
         }
+
         @Override public void onPlayStateChanged(int state) {
-            activity.runOnUiThread(() -> {
-                if (destroyed || !homePageVisible || !surfaceReady) return;
-                updatePreviewInfo();
-                if (state == 1) { // STATE_PLAYING
-                    hideLoading();
-                    retryCount = 0;
-                } else if (state == 3) { // STATE_ERROR
-                    hideLoading();
+            mainHandler.post(() -> {
+                if (destroyed || !activityInForeground || !homePageVisible
+                        || !activity.isLivePreviewEnabled() || !surfaceReady) return;
+                AppLog.i("Live preview player state changed=%d", state);
+                if (state == 1) {
+                    // Do not hide the loading overlay solely because the service emitted a
+                    // PLAYING state; the health loop also verifies actual Surface content.
+                    checkPlaybackHealth();
+                } else if (state == 3) {
+                    setLoadingText("直播播放异常，正在恢复...");
+                    showLoading();
+                    recoverPlayback("player state error", true);
                 }
             });
         }
     };
 
     @Override public void surfaceCreated(SurfaceHolder holder) {
-        if (destroyed || !homePageVisible) return;
-        surfaceReady = true;
+        if (destroyed || !activityInForeground || !homePageVisible || !activity.isLivePreviewEnabled()) return;
+        Surface surface = holder.getSurface();
+        surfaceReady = surface != null && surface.isValid();
+        AppLog.i("Live preview Surface created ready=%s", surfaceReady);
+        if (!surfaceReady) {
+            scheduleRetry();
+            return;
+        }
         if (serviceBound && playerService != null) {
-            attachAndPlay();
-        } else if (!serviceBound) {
-            bindServiceAsync();
+            attachAndPlay(true);
+        } else {
+            bootstrapPlayerServiceAndBind("surface-created");
         }
         startChecking();
     }
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        if (destroyed || !activityInForeground || !homePageVisible || !activity.isLivePreviewEnabled()) return;
+        Surface surface = holder.getSurface();
+        surfaceReady = surface != null && surface.isValid();
+        if (surfaceReady) {
+            if (serviceBound && playerService != null
+                    && System.currentTimeMillis() - lastStartCommandAt > START_COMMAND_DEBOUNCE_MS) {
+                attachAndPlay(false);
+            } else if (!serviceBound && !binding && !rootBootstrapInProgress) {
+                bootstrapPlayerServiceAndBind("surface-changed");
+            }
+            startChecking();
+        }
     }
 
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         if (destroyed) return;
+        AppLog.i("Live preview Surface destroyed");
         surfaceReady = false;
-        hideLoading();
+        stopChecking();
+        mainHandler.removeCallbacks(loadingCheckRunnable);
+        pixelCopyInFlight = false;
         if (playerService != null) {
             try {
                 playerService.setSurface(null);
                 playerService.pausePreview();
             } catch (Exception ignored) {
             }
+        }
+        lastStartCommandAt = 0L;
+    }
+
+    /** Isolates API-24 PixelCopy references from the API-21 main class verifier. */
+    private static final class PixelCopyCompat {
+        static final int SUCCESS = android.view.PixelCopy.SUCCESS;
+        static final int ERROR_SOURCE_NO_DATA = android.view.PixelCopy.ERROR_SOURCE_NO_DATA;
+
+        static void request(SurfaceView source, Bitmap destination,
+                            android.view.PixelCopy.OnPixelCopyFinishedListener listener,
+                            Handler handler) {
+            android.view.PixelCopy.request(source, destination, listener, handler);
         }
     }
 }

@@ -19,11 +19,36 @@ import java.util.WeakHashMap;
 /** Shared, high-contrast focus feedback for TV/DPAD navigation. */
 final class FocusEffects {
     private static final Map<View, FocusOverlay> ACTIVE = new WeakHashMap<>();
+    // Views in this map may receive the global focus ring, but must never be geometrically scaled.
+    private static final Map<View, Boolean> SCALE_DISABLED = new WeakHashMap<>();
 
     private FocusEffects() {
     }
 
     static void apply(View view, boolean hasFocus, float requestedScale, Context context) {
+        applyInternal(view, hasFocus, requestedScale, context, true);
+    }
+
+    /** Focus feedback for fixed-size containers such as Dock slots; no geometry scaling. */
+    static void disableScale(View view) {
+        if (view == null) return;
+        synchronized (SCALE_DISABLED) {
+            SCALE_DISABLED.put(view, Boolean.TRUE);
+        }
+        view.animate().cancel();
+        view.setScaleX(1f);
+        view.setScaleY(1f);
+    }
+
+    static void applyWithoutScale(View view, boolean hasFocus, Context context) {
+        // Register the policy before applying focus state. MainActivity's global focus
+        // listener may run before or after this view's local focus callback.
+        disableScale(view);
+        applyInternal(view, hasFocus, 1f, context, false);
+    }
+
+    private static void applyInternal(View view, boolean hasFocus, float requestedScale,
+                                      Context context, boolean allowScale) {
         if (view == null || context == null) return;
         float density = context.getResources().getDisplayMetrics().density;
         boolean stateChanged = false;
@@ -53,9 +78,16 @@ final class FocusEffects {
             }
         }
 
-        // Multiple focus callbacks can refer to the same view; animate only once per transition.
+        boolean scaleDisabled;
+        synchronized (SCALE_DISABLED) {
+            scaleDisabled = SCALE_DISABLED.containsKey(view);
+        }
+
+        // Multiple focus callbacks can refer to the same view. The per-view policy is
+        // authoritative, so the global listener cannot re-enable scaling on a Dock slot.
         if (stateChanged) {
-            float targetScale = hasFocus ? Math.max(1.07f, requestedScale) : 1f;
+            float targetScale = hasFocus && allowScale && !scaleDisabled
+                    ? Math.max(1.07f, requestedScale) : 1f;
             view.animate().cancel();
             view.animate()
                     .scaleX(targetScale)

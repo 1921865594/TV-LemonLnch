@@ -1,18 +1,15 @@
 package com.LemonLnch.ui;
 
+import com.weekd.miracastreceiver.util.AppLog;
+
 import android.content.Context;
-import android.content.ContentValues;
 import android.content.pm.PackageInfo;
-import android.database.Cursor;
-import android.os.ParcelFileDescriptor;
 import android.content.pm.PackageManager;
-import android.os.Environment;
 import android.os.Build;
 import android.os.Process;
 import android.os.Handler;
 import android.os.Looper;
 import android.net.Uri;
-import android.provider.MediaStore;
 
 import androidx.core.content.FileProvider;
 
@@ -26,7 +23,6 @@ import java.io.FileOutputStream;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.OutputStream;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.net.HttpURLConnection;
@@ -35,6 +31,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -169,10 +166,8 @@ final class AppUpdateManager {
     void downloadRelease(Context context, ReleaseInfo release, long installedVersionCode,
                          DownloadCallback callback) {
         executor.execute(() -> {
-            Uri destinationUri = null;
-            File legacyPartialFile = null;
-            File legacyFinalFile = null;
-            OutputStream destinationOutput = null;
+            File partialFile = null;
+            File finalFile = null;
             boolean downloadCompleted = false;
             try {
                 if (release == null || release.apkDownloadUrl == null) {
@@ -187,48 +182,26 @@ final class AppUpdateManager {
                     throw new IOException("APK 下载地址不是安全的 HTTPS 地址");
                 }
 
-                String safeName = sanitizeFileName(release.apkName);
-                if (!safeName.toLowerCase(Locale.US).endsWith(".apk")) safeName += ".apk";
-                String displayName = "TV-LemonLnch-" + safeName;
-
-                // Create the final destination in the shared public Download directory
-                // BEFORE opening the network stream. No APK is downloaded to app cache.
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                    Uri downloads = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
-                    String selection = MediaStore.Downloads.DISPLAY_NAME + "=? AND "
-                            + MediaStore.Downloads.RELATIVE_PATH + "=?";
-                    context.getContentResolver().delete(downloads, selection,
-                            new String[]{displayName, Environment.DIRECTORY_DOWNLOADS + "/"});
-
-                    ContentValues values = new ContentValues();
-                    values.put(MediaStore.Downloads.DISPLAY_NAME, displayName);
-                    values.put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive");
-                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                    values.put(MediaStore.Downloads.IS_PENDING, 1);
-                    destinationUri = context.getContentResolver().insert(downloads, values);
-                    if (destinationUri == null) {
-                        throw new IOException("无法在公共 Download 目录创建安装包");
-                    }
-                    destinationOutput = context.getContentResolver().openOutputStream(destinationUri, "w");
-                    if (destinationOutput == null) {
-                        throw new IOException("无法写入公共 Download 目录");
-                    }
-                } else {
-                    File publicDirectory = Environment.getExternalStoragePublicDirectory(
-                            Environment.DIRECTORY_DOWNLOADS);
-                    if (!publicDirectory.exists() && !publicDirectory.mkdirs()) {
-                        throw new IOException("无法创建公共 Download 目录");
-                    }
-                    legacyFinalFile = new File(publicDirectory, displayName);
-                    legacyPartialFile = new File(publicDirectory, displayName + ".part");
-                    if (legacyPartialFile.exists() && !legacyPartialFile.delete()) {
-                        throw new IOException("无法清理上次未完成的下载文件");
-                    }
-                    if (legacyFinalFile.exists() && !legacyFinalFile.delete()) {
-                        throw new IOException("无法替换 Download 目录中的旧安装包");
-                    }
-                    destinationOutput = new FileOutputStream(legacyPartialFile, false);
+                // Download into this app's private cache. Do not insert a MediaStore row:
+                // MediaProvider can reject a repeated public Download path with
+                // SQLITE_CONSTRAINT_UNIQUE (files.data), even after a previous row was deleted.
+                // FileProvider exposes this private cache file to the system installer on API 21-36.
+                File updateDirectory = new File(context.getCacheDir(), "app-updates");
+                if (!updateDirectory.exists() && !updateDirectory.mkdirs()) {
+                    throw new IOException("无法创建应用更新缓存目录");
                 }
+                String assetName = sanitizeFileName(release.apkName);
+                if (assetName.toLowerCase(Locale.US).endsWith(".apk")) {
+                    assetName = assetName.substring(0, assetName.length() - 4);
+                }
+                if (assetName.length() > 72) assetName = assetName.substring(0, 72);
+                String versionPart = sanitizeFileName(release.version);
+                String uniquePart = System.currentTimeMillis() + "-"
+                        + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+                String fileName = "TV-LemonLnch-" + versionPart + "-" + assetName
+                        + "-" + uniquePart + ".apk";
+                finalFile = new File(updateDirectory, fileName);
+                partialFile = new File(updateDirectory, "." + fileName + ".part");
 
                 HttpURLConnection connection = openConnection(release.apkDownloadUrl, false);
                 try {
@@ -236,19 +209,17 @@ final class AppUpdateManager {
                     if (responseCode != HttpURLConnection.HTTP_OK) {
                         throw new IOException("APK 下载失败（HTTP " + responseCode + "）");
                     }
-                    long contentLength = connection.getContentLengthLong();
+                    long contentLength = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                            ? connection.getContentLengthLong() : connection.getContentLength();
                     if (contentLength > MAX_APK_SIZE_BYTES) {
                         throw new IOException("更新安装包超过允许的大小限制");
                     }
 
                     MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
-                    long totalBytes = 0;
+                    long totalBytes = 0L;
                     int lastReportedPercent = -1;
-                    InputStream networkInput = new BufferedInputStream(connection.getInputStream());
-                    OutputStream outputStream = destinationOutput;
-                    destinationOutput = null;
-                    try (InputStream input = networkInput;
-                         OutputStream output = outputStream) {
+                    try (InputStream input = new BufferedInputStream(connection.getInputStream());
+                         FileOutputStream output = new FileOutputStream(partialFile, false)) {
                         byte[] buffer = new byte[64 * 1024];
                         int count;
                         while ((count = input.read(buffer)) != -1) {
@@ -258,7 +229,7 @@ final class AppUpdateManager {
                             }
                             output.write(buffer, 0, count);
                             sha256.update(buffer, 0, count);
-                            if (contentLength > 0) {
+                            if (contentLength > 0L) {
                                 int percent = (int) Math.min(100L, totalBytes * 100L / contentLength);
                                 if (percent != lastReportedPercent) {
                                     lastReportedPercent = percent;
@@ -268,122 +239,59 @@ final class AppUpdateManager {
                             }
                         }
                         output.flush();
-                        if (output instanceof FileOutputStream) {
-                            ((FileOutputStream) output).getFD().sync();
-                        }
+                        output.getFD().sync();
                     }
 
-                    if (totalBytes <= 0 || (contentLength > 0 && totalBytes != contentLength)) {
+                    if (totalBytes <= 0L || (contentLength > 0L && totalBytes != contentLength)) {
                         throw new IOException("下载文件不完整，请重试");
                     }
                     verifyDigest(release.apkDigest, sha256.digest());
-
-                    // On Android 10+, parse the APK through its MediaStore file descriptor.
-                    // On Android 9, the temporary .part file is already in public Download.
-                    PackageInfo downloadedInfo;
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                        downloadedInfo = getPackageArchiveInfoFromUri(context, destinationUri);
-                    } else {
-                        if (!legacyPartialFile.renameTo(legacyFinalFile)) {
-                            throw new IOException("无法完成 Download 目录中的安装包文件");
-                        }
-                        legacyPartialFile = null;
-                        downloadedInfo = context.getPackageManager().getPackageArchiveInfo(
-                                legacyFinalFile.getAbsolutePath(), 0);
-                    }
-
-                    if (downloadedInfo == null
-                            || !context.getPackageName().equals(downloadedInfo.packageName)) {
-                        throw new IOException("下载的 APK 不是本应用，已阻止安装");
-                    }
-                    if (downloadedInfo.getLongVersionCode() <= installedVersionCode) {
-                        throw new IOException("下载的 APK 版本号没有高于当前版本，无法作为更新安装");
-                    }
-                    if (downloadedInfo.versionName != null
-                            && compareVersions(downloadedInfo.versionName, release.version) < 0) {
-                        throw new IOException("APK 内部版本号低于 GitHub Release 标记，已阻止安装");
-                    }
-
-                    // Verify the APK itself contains native libraries for this process ABI.
-                    // This prevents a misnamed/wrong-architecture GitHub asset from being installed.
-                    verifyApkArchitecture(context, destinationUri, legacyFinalFile, release.abi);
-
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                        ContentValues ready = new ContentValues();
-                        ready.put(MediaStore.Downloads.IS_PENDING, 0);
-                        int updated = context.getContentResolver().update(destinationUri, ready, null, null);
-                        if (updated <= 0) throw new IOException("无法将安装包发布到公共 Download 目录");
-                    }
-
-                    downloadCompleted = true;
-                    Uri publicApkUri = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
-                            ? destinationUri
-                            : FileProvider.getUriForFile(context,
-                                    context.getPackageName() + ".fileprovider", legacyFinalFile);
-                    mainHandler.post(() -> callback.onProgress(100));
-                    mainHandler.post(() -> callback.onDownloaded(publicApkUri));
                 } finally {
                     connection.disconnect();
                 }
-            } catch (Exception e) {
-                String message = readableError(e);
+
+                if (!partialFile.renameTo(finalFile)) {
+                    throw new IOException("无法完成更新安装包文件，请检查应用缓存空间");
+                }
+                partialFile = null;
+
+                PackageInfo downloadedInfo = context.getPackageManager().getPackageArchiveInfo(
+                        finalFile.getAbsolutePath(), 0);
+                if (downloadedInfo == null
+                        || !context.getPackageName().equals(downloadedInfo.packageName)) {
+                    throw new IOException("下载的 APK 不是本应用，已阻止安装");
+                }
+                long downloadedVersionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                        ? downloadedInfo.getLongVersionCode() : (long) downloadedInfo.versionCode;
+                if (downloadedVersionCode <= installedVersionCode) {
+                    throw new IOException("下载的 APK 版本号没有高于当前版本，无法作为更新安装");
+                }
+                if (downloadedInfo.versionName != null
+                        && compareVersions(downloadedInfo.versionName, release.version) < 0) {
+                    throw new IOException("APK 内部版本号低于 GitHub Release 标记，已阻止安装");
+                }
+                verifyApkArchitecture(finalFile, release.abi);
+
+                Uri apkUri = FileProvider.getUriForFile(context,
+                        context.getPackageName() + ".fileprovider", finalFile);
+                downloadCompleted = true;
+                mainHandler.post(() -> callback.onProgress(100));
+                mainHandler.post(() -> callback.onDownloaded(apkUri));
+            } catch (Exception error) {
+                String message = readableError(error);
+                AppLog.e(error, "Update APK download/verification failed");
                 mainHandler.post(() -> callback.onError(message));
             } finally {
-                if (destinationOutput != null) {
-                    try { destinationOutput.close(); } catch (IOException ignored) { }
+                if (partialFile != null && partialFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partialFile.delete();
                 }
-                if (!downloadCompleted) {
-                    if (destinationUri != null) {
-                        // Remove the incomplete/invalid public Download item.
-                        context.getContentResolver().delete(destinationUri, null, null);
-                    }
-                    if (legacyPartialFile != null && legacyPartialFile.exists()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        legacyPartialFile.delete();
-                    }
-                    if (legacyFinalFile != null && legacyFinalFile.exists()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        legacyFinalFile.delete();
-                    }
+                if (!downloadCompleted && finalFile != null && finalFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    finalFile.delete();
                 }
             }
         });
-    }
-
-    private PackageInfo getPackageArchiveInfoFromUri(Context context, Uri apkUri) throws IOException {
-        if (apkUri == null) throw new IOException("Download 目录中的 APK 地址无效");
-
-        // The MediaStore row was created by this app. On Android versions exposing
-        // DATA for owned downloads, this resolves the real public Download file path.
-        String[] projection = {MediaStore.MediaColumns.DATA};
-        try (Cursor cursor = context.getContentResolver().query(apkUri, projection, null, null, null)) {
-            if (cursor != null && cursor.moveToFirst()) {
-                int index = cursor.getColumnIndex(MediaStore.MediaColumns.DATA);
-                if (index >= 0 && !cursor.isNull(index)) {
-                    String path = cursor.getString(index);
-                    if (path != null && !path.isEmpty()) {
-                        PackageInfo info = context.getPackageManager().getPackageArchiveInfo(path, 0);
-                        if (info != null) return info;
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-            // Fall back to parsing via the open file descriptor below.
-        }
-
-        // No private cache copy is made: PackageManager reads the exact public
-        // Download file through this still-open descriptor.
-        try (ParcelFileDescriptor descriptor = context.getContentResolver()
-                .openFileDescriptor(apkUri, "r")) {
-            if (descriptor != null) {
-                String descriptorPath = "/proc/self/fd/" + descriptor.getFd();
-                PackageInfo info = context.getPackageManager().getPackageArchiveInfo(descriptorPath, 0);
-                if (info != null) return info;
-            }
-        } catch (Exception ignored) {
-            // Report a clear validation error below; never install an unverified archive.
-        }
-        throw new IOException("APK 已下载到公共 Download，但系统无法读取其安装信息，已阻止安装");
     }
 
     void shutdown() {
@@ -433,7 +341,13 @@ final class AppUpdateManager {
      * receive the armeabi-v7a split so PackageInstaller can update it in place.
      */
     private static String getCurrentAbi() throws IOException {
-        boolean process64Bit = Process.is64Bit();
+        boolean process64Bit;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            process64Bit = Process.is64Bit();
+        } else {
+            String architecture = System.getProperty("os.arch", "").toLowerCase(Locale.US);
+            process64Bit = architecture.contains("64") || architecture.contains("aarch64");
+        }
         String[] supported = Build.SUPPORTED_ABIS;
         if (process64Bit) {
             for (String abi : supported) {
@@ -481,24 +395,15 @@ final class AppUpdateManager {
                 : "armeabi-v7a".equals(requiredAbi) && hasArmV7;
     }
 
-    /**
-     * Reads the APK from its public Download URI/file and checks lib/<abi>/*.so entries.
-     * No private cache copy is created.
-     */
-    private void verifyApkArchitecture(Context context, Uri apkUri, File legacyFile,
-                                       String expectedAbi) throws IOException {
-        InputStream source;
-        if (legacyFile != null) {
-            source = new FileInputStream(legacyFile);
-        } else {
-            if (apkUri == null) throw new IOException("无法验证下载 APK 的 CPU 架构");
-            source = context.getContentResolver().openInputStream(apkUri);
-            if (source == null) throw new IOException("无法读取 Download 目录中的 APK 以验证 CPU 架构");
+    /** Checks the downloaded private-cache APK contains only the expected process ABI. */
+    private void verifyApkArchitecture(File apkFile, String expectedAbi) throws IOException {
+        if (apkFile == null || !apkFile.isFile()) {
+            throw new IOException("无法验证下载 APK 的 CPU 架构：安装包文件不存在");
         }
-
         boolean foundExpectedNativeLibrary = false;
         boolean foundOtherAbiNativeLibrary = false;
-        try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(source))) {
+        try (ZipInputStream zip = new ZipInputStream(
+                new BufferedInputStream(new FileInputStream(apkFile)))) {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
                 String entryName = entry.getName();

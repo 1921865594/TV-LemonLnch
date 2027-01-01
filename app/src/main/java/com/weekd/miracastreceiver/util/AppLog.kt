@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
+import android.database.sqlite.SQLiteConstraintException
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -82,6 +83,7 @@ object AppLog {
 
     @Volatile private var appContext: Context? = null
     @Volatile private var cachedMediaUri: Uri? = null
+    @Volatile private var mediaStoreRetryAfterMs: Long = 0L
     @Volatile private var cachedPublicFile: File? = null
     @Volatile private var startupClearWaitingForPermission = false
 
@@ -427,13 +429,23 @@ object AppLog {
             i("PERMISSION SNAPSHOT BEGIN stage=$stage sdk=${Build.VERSION.SDK_INT} target=${context.applicationInfo.targetSdkVersion} count=${requested.size}")
             requested.forEach { permission ->
                 val state = try {
-                    if (context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) "GRANTED" else "DENIED"
+                    if (permission == android.Manifest.permission.REQUEST_INSTALL_PACKAGES) {
+                        // This is app-op gated on Android 8+, not a runtime permission.
+                        // Its authoritative state is logged separately with canRequestPackageInstalls().
+                        "SPECIAL_ACCESS_CHECKED_SEPARATELY"
+                    } else if (context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) "GRANTED" else "DENIED"
                 } catch (error: Exception) {
                     "UNKNOWN(${error.javaClass.simpleName})"
                 }
                 i("PERMISSION stage=$stage name=$permission state=$state")
             }
 
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val canInstallPackages = runCatching {
+                    context.packageManager.canRequestPackageInstalls()
+                }.getOrDefault(false)
+                i("SPECIAL_PERMISSION stage=$stage name=REQUEST_INSTALL_PACKAGES canRequestPackageInstalls=$canInstallPackages")
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 i("SPECIAL_PERMISSION stage=$stage name=SYSTEM_ALERT_WINDOW state=${Settings.canDrawOverlays(context)}")
                 i("SPECIAL_PERMISSION stage=$stage name=WRITE_SETTINGS state=${Settings.System.canWrite(context)}")
@@ -480,6 +492,10 @@ object AppLog {
         try {
             withSharedLogLock(context) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    if (System.currentTimeMillis() < mediaStoreRetryAfterMs) {
+                        appendPrivateFallbackBytesUnlocked(context, content)
+                        return@withSharedLogLock
+                    }
                     val uri = getOrCreateMediaStoreUri(context)
                     val stream = context.contentResolver.openOutputStream(uri, "wa")
                         ?: throw IllegalStateException("MediaStore returned a null log output stream")
@@ -517,36 +533,68 @@ object AppLog {
 
     private fun getOrCreateMediaStoreUri(context: Context): Uri {
         cachedMediaUri?.let { return it }
+        val now = System.currentTimeMillis()
+        if (now < mediaStoreRetryAfterMs) {
+            throw IllegalStateException("MediaStore log destination is temporarily unavailable; using private fallback")
+        }
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
         val projection = arrayOf(MediaStore.MediaColumns._ID)
         val selection = "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH}=?"
-        context.contentResolver.query(
-            collection,
-            projection,
-            selection,
-            arrayOf(LOG_FILE_NAME, LOG_RELATIVE_PATH),
-            "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
-                return ContentUris.withAppendedId(collection, id).also { cachedMediaUri = it }
+        fun findExisting(selectionValue: String, args: Array<String>): Uri? {
+            return context.contentResolver.query(
+                collection,
+                projection,
+                selectionValue,
+                args,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
+                    ContentUris.withAppendedId(collection, id)
+                } else null
             }
         }
 
+        // First use the exact destination. Some OEM MediaProviders normalize or
+        // rewrite RELATIVE_PATH; a name-only lookup is used as a safe duplicate-row
+        // recovery before attempting another INSERT with the same files._data value.
+        findExisting(selection, arrayOf(LOG_FILE_NAME, LOG_RELATIVE_PATH))?.let {
+            cachedMediaUri = it
+            return it
+        }
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, LOG_FILE_NAME)
             put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
             put(MediaStore.MediaColumns.RELATIVE_PATH, LOG_RELATIVE_PATH)
         }
-        val uri = context.contentResolver.insert(collection, values)
-            ?: throw IllegalStateException("Unable to create runtime log in public Downloads")
-        cachedMediaUri = uri
-        return uri
+        try {
+            val uri = context.contentResolver.insert(collection, values)
+                ?: throw IllegalStateException("Unable to create runtime log in public Downloads")
+            cachedMediaUri = uri
+            mediaStoreRetryAfterMs = 0L
+            return uri
+        } catch (collision: SQLiteConstraintException) {
+            // Another process or an OEM provider may have created the row between
+            // the query and insert, or may expose it under a normalized relative path.
+            val existing = findExisting("${MediaStore.MediaColumns.DISPLAY_NAME}=?",
+                arrayOf(LOG_FILE_NAME))
+            if (existing != null) {
+                cachedMediaUri = existing
+                mediaStoreRetryAfterMs = 0L
+                Log.w(TAG, "Recovered existing MediaStore log row after UNIQUE path collision")
+                return existing
+            }
+            // Avoid retrying a guaranteed UNIQUE failure every one-second flush. The
+            // private fallback remains writable and a fresh MediaStore query is retried later.
+            mediaStoreRetryAfterMs = System.currentTimeMillis() + 120_000L
+            throw collision
+        }
     }
 
     private fun clearStoredLogFiles(context: Context) {
         withSharedLogLock(context) {
             cachedMediaUri = null
+            mediaStoreRetryAfterMs = 0L
             cachedPublicFile = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI

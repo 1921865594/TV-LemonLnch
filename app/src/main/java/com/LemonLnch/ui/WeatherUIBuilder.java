@@ -62,8 +62,11 @@ public class WeatherUIBuilder {
         top.addView(title, new LinearLayout.LayoutParams(0, -1, 1));
 
         TextClock clock = new TextClock(activity);
-        clock.setFormat12Hour("h:mm");
-        clock.setFormat24Hour(activity.prefs.getBoolean("use_24h", true) ? "HH:mm" : "h:mm");
+        String selectedClockFormat = activity.prefs.getBoolean("use_24h", true) ? "HH:mm" : "h:mm a";
+        // TextClock chooses one formatter based on the device-wide time setting.
+        // Set both formatters so the launcher's own 24-hour preference always wins.
+        clock.setFormat12Hour(selectedClockFormat);
+        clock.setFormat24Hour(selectedClockFormat);
         clock.setGravity(Gravity.CENTER);
         clock.setTextColor(Color.WHITE);
         clock.setTextSize(24);
