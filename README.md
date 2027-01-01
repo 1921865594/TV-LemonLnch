@@ -1,7 +1,7 @@
 <a id="中文"></a>
 # 柠檬桌面（TV-LemonLnch）
 
-**面向 Android TV / Google TV / Fire TV 及 Android 电视盒子的遥控器友好型桌面启动器，同时集成多协议投屏接收、网页文件传输和可选 IPTV 直播预览。**
+**面向 Android TV / Google TV / Fire TV 及 Android 电视盒子的遥控器友好型桌面启动器，同时集成多协议投屏接收、网页文件传输和可选 IPTV 直播预览，部分功能需要root权限支持。**
 
 [中文](#中文) · [English](#english) · [项目仓库](https://github.com/1921865594/TV-LemonLnch) · [Releases / APK 下载](https://github.com/1921865594/TV-LemonLnch/releases) · [IPTV 预览组件](https://github.com/1921865594/Lemon-IPTV-v2)
 
