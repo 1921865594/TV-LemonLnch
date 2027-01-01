@@ -53,8 +53,8 @@ android {
         // API 21+ has native multidex support; no MultiDexApplication is needed.
         multiDexEnabled true
         targetSdk 34
-        versionCode 1021
-        versionName "1.2.1"
+        versionCode 1022
+        versionName "1.2.2"
         buildConfigField 'boolean', 'USE_UXPLAY', useUxPlay.toString()
         buildConfigField 'boolean', 'UIBC_ENABLED', uibcEnabled.toString()
         if (useUxPlay) {
